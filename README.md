@@ -2,8 +2,6 @@
 
 Machine learning service for MANUSIGHT, a publishing workflow management system. This repository is standalone: it exposes a FastAPI HTTP service that MANUSIGHT's Laravel backend calls for predictions. It does not contain and does not need access to Laravel code.
 
-> Naming note: this README uses the descriptive title above per request. If you want something shorter for day-to-day reference (READMEs, badges, slide decks), consider **"Publishing Timeline Estimator (Random Forest)"** or just the repo name, **`random-forest-publishing-timeline-estimation`**. Pick whichever you'll actually type — this file works with any of them.
-
 ## Purpose
 
 The service predicts how long each stage of the editorial/publishing workflow will take, in days, so MANUSIGHT can show authors and editors an estimated timeline:
