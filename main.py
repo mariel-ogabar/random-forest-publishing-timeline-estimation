@@ -80,3 +80,43 @@ def predict(payload: PredictRequest):
         model_version=MODEL_VERSION,
         used_avg_eic_duration_fallback=used_fallback,
     )
+    
+# -----------------------------
+# Production Model Artifacts & Version
+# -----------------------------
+PROD_MODEL_PATH = "models/production_model.pkl"
+PROD_ENCODER_PATH = "models/production_subject_encoder.pkl"
+
+prod_model = joblib.load(PROD_MODEL_PATH)
+prod_encoder = joblib.load(PROD_ENCODER_PATH)
+
+PROD_MODEL_VERSION = "rf4_v1"
+
+class ProductionPredictRequest(BaseModel):
+    subject_area: str
+    number_of_pages: int = Field(ge=1)
+    twg_copyeditor_workload: int = Field(ge=0)
+    twg_typesetter_workload: int = Field(ge=0)
+
+class ProductionPredictResponse(BaseModel):
+    predicted_days: float
+    model_version: str
+
+@app.post("/predict/production", response_model=ProductionPredictResponse)
+def predict_production(payload: ProductionPredictRequest):
+    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
+    subject_encoded = prod_encoder.transform(subject_df)
+
+    numeric = np.array([[
+        payload.number_of_pages,
+        payload.twg_copyeditor_workload,
+        payload.twg_typesetter_workload
+    ]])
+
+    features = np.hstack([subject_encoded, numeric])
+    predicted_days = float(prod_model.predict(features)[0])
+
+    return ProductionPredictResponse(
+        predicted_days=round(predicted_days, 2),
+        model_version=PROD_MODEL_VERSION,
+    )
