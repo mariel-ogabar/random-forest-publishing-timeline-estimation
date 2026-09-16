@@ -209,6 +209,7 @@ def predict_peer_review_recalc(payload: PeerReviewRecalcRequest):
         model_version=RF2_RECALC_MODEL_VERSION,
     )
 
+
 # -----------------------------
 # Publication Model Artifacts & Version
 # -----------------------------
