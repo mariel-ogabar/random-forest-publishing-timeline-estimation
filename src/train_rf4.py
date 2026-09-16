@@ -26,7 +26,9 @@ FEATURES = [
     "subject_area",
     "number_of_pages",
     "twg_copyeditor_workload",
-    "twg_typesetter_workload"
+    "twg_typesetter_workload",
+    "avg_copyediting_duration",
+    "avg_typesetter_duration"
 ]
 
 TARGET = "production_duration_days"
@@ -70,7 +72,9 @@ X_test_subject = encoder.transform(
 numeric_features = [
     "number_of_pages",
     "twg_copyeditor_workload",
-    "twg_typesetter_workload"
+    "twg_typesetter_workload",
+    "avg_copyediting_duration",
+    "avg_typesetter_duration"
 ]
 
 X_train_numeric = X_train[numeric_features].to_numpy()
