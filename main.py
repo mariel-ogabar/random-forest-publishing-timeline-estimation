@@ -80,7 +80,7 @@ def predict(payload: PredictRequest):
         model_version=MODEL_VERSION,
         used_avg_eic_duration_fallback=used_fallback,
     )
-    
+
 # -----------------------------
 # Production Model Artifacts & Version
 # -----------------------------
@@ -97,6 +97,8 @@ class ProductionPredictRequest(BaseModel):
     number_of_pages: int = Field(ge=1)
     twg_copyeditor_workload: int = Field(ge=0)
     twg_typesetter_workload: int = Field(ge=0)
+    avg_copyediting_duration: float = Field(ge=0)
+    avg_typesetter_duration: float = Field(ge=0)
 
 class ProductionPredictResponse(BaseModel):
     predicted_days: float
@@ -110,7 +112,9 @@ def predict_production(payload: ProductionPredictRequest):
     numeric = np.array([[
         payload.number_of_pages,
         payload.twg_copyeditor_workload,
-        payload.twg_typesetter_workload
+        payload.twg_typesetter_workload,
+        payload.avg_copyediting_duration,
+        payload.avg_typesetter_duration
     ]])
 
     features = np.hstack([subject_encoded, numeric])
@@ -203,4 +207,45 @@ def predict_peer_review_recalc(payload: PeerReviewRecalcRequest):
     return PeerReviewRecalcResponse(
         predicted_days=round(predicted_days, 2),
         model_version=RF2_RECALC_MODEL_VERSION,
+    )
+
+
+# -----------------------------
+# Publication Model Artifacts & Version
+# -----------------------------
+PUB_MODEL_PATH = "models/publication_model.pkl"
+PUB_ENCODER_PATH = "models/publication_subject_encoder.pkl"
+
+pub_model = joblib.load(PUB_MODEL_PATH)
+pub_encoder = joblib.load(PUB_ENCODER_PATH)
+
+PUB_MODEL_VERSION = "rf5_v1"
+
+class PublicationPredictRequest(BaseModel):
+    subject_area: str
+    number_of_pages: int = Field(ge=1)
+    issue_volume_backlog: int = Field(ge=0)
+    editorial_indexing_staff_workload: int = Field(ge=0)
+
+class PublicationPredictResponse(BaseModel):
+    predicted_days: float
+    model_version: str
+
+@app.post("/predict/publication", response_model=PublicationPredictResponse)
+def predict_publication(payload: PublicationPredictRequest):
+    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
+    subject_encoded = pub_encoder.transform(subject_df)
+
+    numeric = np.array([[
+        payload.number_of_pages,
+        payload.issue_volume_backlog,
+        payload.editorial_indexing_staff_workload
+    ]])
+
+    features = np.hstack([subject_encoded, numeric])
+    predicted_days = float(pub_model.predict(features)[0])
+
+    return PublicationPredictResponse(
+        predicted_days=round(predicted_days, 2),
+        model_version=PUB_MODEL_VERSION,
     )
