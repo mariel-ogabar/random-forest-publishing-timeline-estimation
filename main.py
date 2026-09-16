@@ -120,3 +120,87 @@ def predict_production(payload: ProductionPredictRequest):
         predicted_days=round(predicted_days, 2),
         model_version=PROD_MODEL_VERSION,
     )
+
+# -----------------------------
+# RF-2 Peer Review — Early & Recalculation Model Artifacts & Versions
+# -----------------------------
+# Unlike RF-1/RF-4, these are saved as full sklearn Pipelines (the
+# ColumnTransformer/OneHotEncoder is baked in), so no separate encoder
+# file is loaded and no manual encoding is needed at predict time —
+# just build a DataFrame with the same column names used in training
+# (see src/train_rf2_early.py / src/train_rf2_recalculation.py) and
+# call pipeline.predict() directly.
+
+RF2_EARLY_MODEL_PATH = "models/rf2_peer_review_early.joblib"
+RF2_RECALC_MODEL_PATH = "models/rf2_peer_review_recalculation.joblib"
+
+rf2_early_pipeline = joblib.load(RF2_EARLY_MODEL_PATH)
+rf2_recalc_pipeline = joblib.load(RF2_RECALC_MODEL_PATH)
+
+RF2_EARLY_MODEL_VERSION = "rf2_early_v1"
+RF2_RECALC_MODEL_VERSION = "rf2_recalc_v1"
+
+
+class PeerReviewEarlyRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
+
+
+class PeerReviewEarlyResponse(BaseModel):
+    predicted_days: float
+    model_version: str
+
+
+@app.post("/predict-peer-review-early", response_model=PeerReviewEarlyResponse)
+def predict_peer_review_early(payload: PeerReviewEarlyRequest):
+    # Same shape as training: a DataFrame with the exact column names
+    # the ColumnTransformer was fit on (subject_area, page_count).
+    X = pd.DataFrame([{
+        "subject_area": payload.subject_area,
+        "page_count": payload.page_count,
+    }])
+
+    predicted_days = float(rf2_early_pipeline.predict(X)[0])
+
+    return PeerReviewEarlyResponse(
+        predicted_days=round(predicted_days, 2),
+        model_version=RF2_EARLY_MODEL_VERSION,
+    )
+
+
+class PeerReviewRecalcRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
+    reviewer_count: int = Field(ge=0)
+    reviewer_workload: float = Field(ge=0)
+    reviewer_avg_duration: float = Field(ge=0)
+    reviewer_response_rate: float = Field(ge=0)
+    reviewer_subject_match_ratio: float = Field(ge=0)
+
+
+class PeerReviewRecalcResponse(BaseModel):
+    predicted_days: float
+    model_version: str
+
+
+@app.post("/predict-peer-review-recalc", response_model=PeerReviewRecalcResponse)
+def predict_peer_review_recalc(payload: PeerReviewRecalcRequest):
+    # Column order doesn't matter here — the pipeline's ColumnTransformer
+    # selects by name — but every column the training script listed in
+    # CATEGORICAL_FEATURES + NUMERIC_FEATURES must be present.
+    X = pd.DataFrame([{
+        "subject_area": payload.subject_area,
+        "page_count": payload.page_count,
+        "reviewer_count": payload.reviewer_count,
+        "reviewer_workload": payload.reviewer_workload,
+        "reviewer_avg_duration": payload.reviewer_avg_duration,
+        "reviewer_response_rate": payload.reviewer_response_rate,
+        "reviewer_subject_match_ratio": payload.reviewer_subject_match_ratio,
+    }])
+
+    predicted_days = float(rf2_recalc_pipeline.predict(X)[0])
+
+    return PeerReviewRecalcResponse(
+        predicted_days=round(predicted_days, 2),
+        model_version=RF2_RECALC_MODEL_VERSION,
+    )
