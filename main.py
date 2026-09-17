@@ -53,7 +53,8 @@ def health():
         "rf2_recalc_loaded": rf2_recalc_model is not None,
         "rf3_early_loaded": rf3_early_model is not None,
         "rf3_recalc_loaded": rf3_recalc_model is not None,
-        "rf4_loaded": production_model is not None,
+        "rf4_early_loaded": rf4_early_model is not None,
+        "rf4_recalc_loaded": rf4_recalc_model is not None,
         "rf5_loaded": pub_model is not None,
     }
 
@@ -96,49 +97,83 @@ def predict(request: PredictRequest):
 
 
 # ============================================================
-# RF4: PRODUCTION
+# RF4: PRODUCTION (EARLY & RECALCULATION)
 # ============================================================
 
-PROD_MODEL_PATH = "models/production_model.pkl"
-PROD_ENCODER_PATH = "models/production_subject_encoder.pkl"
+RF4_EARLY_MODEL_PATH = Path("models/rf4_production_early.joblib")
+RF4_RECALC_MODEL_PATH = Path("models/rf4_production_recalculation.joblib")
 
-prod_model = joblib.load(PROD_MODEL_PATH)
-prod_encoder = joblib.load(PROD_ENCODER_PATH)
+RF4_EARLY_VERSION = "rf4_early_v1"
+RF4_RECALC_VERSION = "rf4_recalc_v1"
 
-PROD_MODEL_VERSION = "rf4_v1"
+rf4_early_model = None
+rf4_recalc_model = None
 
-class ProductionPredictRequest(BaseModel):
+if RF4_EARLY_MODEL_PATH.exists():
+    rf4_early_model = joblib.load(RF4_EARLY_MODEL_PATH)
+
+if RF4_RECALC_MODEL_PATH.exists():
+    rf4_recalc_model = joblib.load(RF4_RECALC_MODEL_PATH)
+
+
+class RF4EarlyRequest(BaseModel):
     subject_area: str
-    number_of_pages: int = Field(ge=1)
+    page_count: int = Field(ge=1)
+
+
+@app.post("/predict-production-early")
+def predict_production_early(request: RF4EarlyRequest):
+    if rf4_early_model is None:
+        return {
+            "status": "error",
+            "message": "RF4 early model is not available."
+        }
+
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count
+    }])
+
+    prediction = rf4_early_model.predict(input_data)[0]
+
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": RF4_EARLY_VERSION
+    }
+
+
+class RF4RecalcRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
     twg_copyeditor_workload: int = Field(ge=0)
     twg_typesetter_workload: int = Field(ge=0)
     avg_copyediting_duration: float = Field(ge=0)
     avg_typesetter_duration: float = Field(ge=0)
 
-class ProductionPredictResponse(BaseModel):
-    predicted_duration_days: float
-    model_version: str
 
-@app.post("/predict/production", response_model=ProductionPredictResponse)
-def predict_production(payload: ProductionPredictRequest):
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = prod_encoder.transform(subject_df)
+@app.post("/predict-production-recalc")
+def predict_production_recalculation(request: RF4RecalcRequest):
+    if rf4_recalc_model is None:
+        return {
+            "status": "error",
+            "message": "RF4 recalculation model is not available."
+        }
 
-    numeric = np.array([[
-        payload.number_of_pages,
-        payload.twg_copyeditor_workload,
-        payload.twg_typesetter_workload,
-        payload.avg_copyediting_duration,
-        payload.avg_typesetter_duration
-    ]])
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count,
+        "twg_copyeditor_workload": request.twg_copyeditor_workload,
+        "twg_typesetter_workload": request.twg_typesetter_workload,
+        "avg_copyediting_duration": request.avg_copyediting_duration,
+        "avg_typesetter_duration": request.avg_typesetter_duration
+    }])
 
-    features = np.hstack([subject_encoded, numeric])
-    predicted_days = float(prod_model.predict(features)[0])
+    prediction = rf4_recalc_model.predict(input_data)[0]
 
-    return ProductionPredictResponse(
-        predicted_duration_days=round(predicted_days, 2),
-        model_version=PROD_MODEL_VERSION,
-    )
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": RF4_RECALC_VERSION
+    }
 
 
 # ============================================================
