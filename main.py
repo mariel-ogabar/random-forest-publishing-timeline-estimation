@@ -99,53 +99,46 @@ def predict(request: PredictRequest):
 # RF4: PRODUCTION
 # ============================================================
 
-PRODUCTION_MODEL_PATH = Path("models/production_model.pkl")
-PRODUCTION_ENCODER_PATH = Path("models/production_subject_encoder.pkl")
+PROD_MODEL_PATH = "models/production_model.pkl"
+PROD_ENCODER_PATH = "models/production_subject_encoder.pkl"
 
-PRODUCTION_MODEL_VERSION = "rf4_v1"
+prod_model = joblib.load(PROD_MODEL_PATH)
+prod_encoder = joblib.load(PROD_ENCODER_PATH)
 
-production_model = None
-production_encoder = None
-
-if (
-    PRODUCTION_MODEL_PATH.exists()
-    and PRODUCTION_ENCODER_PATH.exists()
-):
-    production_model = joblib.load(PRODUCTION_MODEL_PATH)
-    production_encoder = joblib.load(PRODUCTION_ENCODER_PATH)
-
+PROD_MODEL_VERSION = "rf4_v1"
 
 class ProductionPredictRequest(BaseModel):
     subject_area: str
-    page_count: int = Field(ge=1)
+    number_of_pages: int = Field(ge=1)
+    twg_copyeditor_workload: int = Field(ge=0)
+    twg_typesetter_workload: int = Field(ge=0)
+    avg_copyediting_duration: float = Field(ge=0)
+    avg_typesetter_duration: float = Field(ge=0)
 
+class ProductionPredictResponse(BaseModel):
+    predicted_duration_days: float
+    model_version: str
 
-@app.post("/predict/production")
-def predict_production(request: ProductionPredictRequest):
+@app.post("/predict/production", response_model=ProductionPredictResponse)
+def predict_production(payload: ProductionPredictRequest):
+    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
+    subject_encoded = prod_encoder.transform(subject_df)
 
-    if production_model is None or production_encoder is None:
-        return {
-            "status": "error",
-            "message": "Production model files are not available."
-        }
+    numeric = np.array([[
+        payload.number_of_pages,
+        payload.twg_copyeditor_workload,
+        payload.twg_typesetter_workload,
+        payload.avg_copyediting_duration,
+        payload.avg_typesetter_duration
+    ]])
 
-    subject_encoded = production_encoder.transform(
-        [[request.subject_area]]
+    features = np.hstack([subject_encoded, numeric])
+    predicted_days = float(prod_model.predict(features)[0])
+
+    return ProductionPredictResponse(
+        predicted_duration_days=round(predicted_days, 2),
+        model_version=PROD_MODEL_VERSION,
     )
-
-    input_data = np.hstack([
-        subject_encoded,
-        np.array([
-            [request.page_count]
-        ])
-    ])
-
-    prediction = production_model.predict(input_data)[0]
-
-    return {
-        "predicted_duration_days": round(float(prediction), 2),
-        "model_version": PRODUCTION_MODEL_VERSION
-    }
 
 
 # ============================================================
@@ -401,68 +394,39 @@ def predict_revision_recalc(
 # The API should still start without them.
 # ============================================================
 
-PUB_MODEL_PATH = Path(
-    "models/publication_model.pkl"
-)
+PUB_MODEL_PATH = "models/publication_model.pkl"
+PUB_ENCODER_PATH = "models/publication_subject_encoder.pkl"
 
-PUB_ENCODER_PATH = Path(
-    "models/publication_subject_encoder.pkl"
-)
+pub_model = joblib.load(PUB_MODEL_PATH)
+pub_encoder = joblib.load(PUB_ENCODER_PATH)
 
 PUB_MODEL_VERSION = "rf5_v1"
 
-pub_model = None
-pub_encoder = None
-
-
-if PUB_MODEL_PATH.exists() and PUB_ENCODER_PATH.exists():
-
-    pub_model = joblib.load(
-        PUB_MODEL_PATH
-    )
-
-    pub_encoder = joblib.load(
-        PUB_ENCODER_PATH
-    )
-
-
 class PublicationPredictRequest(BaseModel):
     subject_area: str
-    page_count: int = Field(ge=1)
+    number_of_pages: int = Field(ge=1)
+    issue_volume_backlog: int = Field(ge=0)
+    editorial_indexing_staff_workload: int = Field(ge=0)
 
+class PublicationPredictResponse(BaseModel):
+    predicted_days: float
+    model_version: str
 
-@app.post("/predict/publication")
-def predict_publication(
-    request: PublicationPredictRequest
-):
+@app.post("/predict/publication", response_model=PublicationPredictResponse)
+def predict_publication(payload: PublicationPredictRequest):
+    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
+    subject_encoded = pub_encoder.transform(subject_df)
 
-    if pub_model is None or pub_encoder is None:
-        return {
-            "status": "error",
-            "message": (
-                "RF5 publication model is not available yet."
-            )
-        }
+    numeric = np.array([[
+        payload.number_of_pages,
+        payload.issue_volume_backlog,
+        payload.editorial_indexing_staff_workload
+    ]])
 
-    subject_encoded = pub_encoder.transform(
-        [[request.subject_area]]
+    features = np.hstack([subject_encoded, numeric])
+    predicted_days = float(pub_model.predict(features)[0])
+
+    return PublicationPredictResponse(
+        predicted_days=round(predicted_days, 2),
+        model_version=PUB_MODEL_VERSION,
     )
-
-    input_data = np.hstack([
-        subject_encoded,
-        np.array([
-            [request.page_count]
-        ])
-    ])
-
-    prediction = pub_model.predict(
-        input_data
-    )[0]
-
-    return {
-        "predicted_duration_days": round(
-            float(prediction),
-            2
-        ),
-        "model_version": PUB_MODEL_VERSION
-    }
