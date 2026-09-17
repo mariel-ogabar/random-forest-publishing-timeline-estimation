@@ -51,6 +51,8 @@ def health():
         "rf1_loaded": rf1_model is not None,
         "rf2_early_loaded": rf2_early_model is not None,
         "rf2_recalc_loaded": rf2_recalc_model is not None,
+        "rf3_early_loaded": rf3_early_model is not None,
+        "rf3_recalc_loaded": rf3_recalc_model is not None,
         "rf4_loaded": production_model is not None,
         "rf5_loaded": pub_model is not None,
     }
@@ -268,6 +270,120 @@ def predict_peer_review_recalculation(
             2
         ),
         "model_version": RF2_RECALC_VERSION
+    }
+
+
+# ============================================================
+# RF3: REVISION EARLY
+# ============================================================
+
+RF3_EARLY_MODEL_PATH = Path(
+    "models/rf3_revision_early.joblib"
+)
+
+RF3_RECALC_MODEL_PATH = Path(
+    "models/rf3_revision.joblib"
+)
+
+RF3_EARLY_VERSION = "rf3_v1_early"
+RF3_RECALC_VERSION = "rf3_v1_recalc"
+
+rf3_early_model = None
+rf3_recalc_model = None
+
+
+if RF3_EARLY_MODEL_PATH.exists():
+    rf3_early_model = joblib.load(
+        RF3_EARLY_MODEL_PATH
+    )
+
+
+if RF3_RECALC_MODEL_PATH.exists():
+    rf3_recalc_model = joblib.load(
+        RF3_RECALC_MODEL_PATH
+    )
+
+
+class RF3EarlyRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
+
+
+@app.post("/predict-revision-early")
+def predict_revision_early(
+    request: RF3EarlyRequest
+):
+
+    if rf3_early_model is None:
+        return {
+            "status": "error",
+            "message": "RF3 early model is not available."
+        }
+
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count
+        }
+    ])
+
+    prediction = rf3_early_model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": RF3_EARLY_VERSION
+    }
+
+
+# ============================================================
+# RF3: REVISION RECALCULATION
+# ============================================================
+
+class RF3RecalcRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
+    revision_type: str
+    peer_review_duration_days: float = Field(ge=0)
+    reviewer_count: int = Field(ge=0)
+
+
+@app.post("/predict-revision-recalc")
+def predict_revision_recalc(
+    request: RF3RecalcRequest
+):
+
+    if rf3_recalc_model is None:
+        return {
+            "status": "error",
+            "message": "RF3 recalculation model is not available."
+        }
+
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count,
+            "revision_type": request.revision_type,
+            "peer_review_duration_days":
+                request.peer_review_duration_days,
+            "reviewer_count": request.reviewer_count
+        }
+    ])
+
+    prediction = rf3_recalc_model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": RF3_RECALC_VERSION
     }
 
 
