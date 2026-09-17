@@ -1,39 +1,40 @@
-import numpy as np
-import pandas as pd
-import joblib
-
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+from pathlib import Path
 from typing import Optional
 
-# -----------------------------
-# 1. Load model + encoder once at startup
-# -----------------------------
-# Matches the artifacts produced by src/train_rf1.py. Both are retrained
-# on 3 features only (subject_area, eic_workload, avg_eic_duration) —
-# completeness_flag was dropped since Laravel has no way to compute it
-# yet. If these are ever retrained on a different feature set, bump
-# MlPrediction::RF1_MODEL_VERSION on the Laravel side to match.
+import joblib
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
 
-MODEL_PATH = "models/rf1_initial_assessment.pkl"
-ENCODER_PATH = "models/rf1_subject_encoder.pkl"
 
-model = joblib.load(MODEL_PATH)
-encoder = joblib.load(ENCODER_PATH)
+# ============================================================
+# APP
+# ============================================================
+
+app = FastAPI(
+    title="MANUSIGHT ML Service",
+    version="1.0.0"
+)
+
+
+# ============================================================
+# RF1: INITIAL ASSESSMENT
+# ============================================================
+
+RF1_MODEL_PATH = Path("models/rf1_initial_assessment.pkl")
+RF1_ENCODER_PATH = Path("models/rf1_subject_encoder.pkl")
 
 MODEL_VERSION = "rf1_v2"
-
-# Training-set mean of avg_eic_duration (rf1_initial_assessment_synthetic.csv,
-# 1000 rows, no nulls). Used only as a fallback when Laravel sends null —
-# which happens for an EIC with no closed initial_assessment manuscripts
-# yet (MlPrediction::avg_eic_duration is a whereNotNull()->avg(), which
-# returns null with zero matching rows). RandomForestRegressor can't
-# accept NaN directly, so a null has to become *some* number; using the
-# training mean is a neutral placeholder rather than 0, which would look
-# like an unrealistically fast EIC and skew the prediction low.
 AVG_EIC_DURATION_FALLBACK = 3.737
 
-app = FastAPI(title="MANUSIGHT ML Service")
+
+rf1_model = None
+rf1_encoder = None
+
+if RF1_MODEL_PATH.exists() and RF1_ENCODER_PATH.exists():
+    rf1_model = joblib.load(RF1_MODEL_PATH)
+    rf1_encoder = joblib.load(RF1_ENCODER_PATH)
 
 
 class PredictRequest(BaseModel):
@@ -42,214 +43,310 @@ class PredictRequest(BaseModel):
     avg_eic_duration: Optional[float] = Field(default=None, ge=0)
 
 
-class PredictResponse(BaseModel):
-    predicted_days: float
-    model_version: str
-    used_avg_eic_duration_fallback: bool
-
-
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_version": MODEL_VERSION}
+    return {
+        "status": "ok",
+        "model_version": MODEL_VERSION,
+        "rf1_loaded": rf1_model is not None,
+        "rf2_early_loaded": rf2_early_model is not None,
+        "rf2_recalc_loaded": rf2_recalc_model is not None,
+        "rf4_loaded": production_model is not None,
+        "rf5_loaded": pub_model is not None,
+    }
 
 
-@app.post("/predict", response_model=PredictResponse)
-def predict(payload: PredictRequest):
-    avg_eic_duration = payload.avg_eic_duration
-    used_fallback = avg_eic_duration is None
+@app.post("/predict")
+def predict(request: PredictRequest):
 
-    if used_fallback:
-        avg_eic_duration = AVG_EIC_DURATION_FALLBACK
+    if rf1_model is None or rf1_encoder is None:
+        return {
+            "status": "error",
+            "message": "RF1 model files are not available."
+        }
 
-    # Same shape as training: encoder was fit on a DataFrame with a
-    # named "subject_area" column, so transform() needs one too (a plain
-    # list works but triggers a sklearn feature-names mismatch warning).
-    # Unknown subject areas are handled via handle_unknown="ignore"
-    # (encoded as all-zeros) rather than raising.
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = encoder.transform(subject_df)
-
-    numeric = np.array([[payload.eic_workload, avg_eic_duration]])
-
-    features = np.hstack([subject_encoded, numeric])
-
-    predicted_days = float(model.predict(features)[0])
-
-    return PredictResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=MODEL_VERSION,
-        used_avg_eic_duration_fallback=used_fallback,
+    avg_duration = (
+        request.avg_eic_duration
+        if request.avg_eic_duration is not None
+        else AVG_EIC_DURATION_FALLBACK
     )
 
-# -----------------------------
-# Production Model Artifacts & Version
-# -----------------------------
-PROD_MODEL_PATH = "models/production_model.pkl"
-PROD_ENCODER_PATH = "models/production_subject_encoder.pkl"
+    subject_encoded = rf1_encoder.transform(
+        [[request.subject_area]]
+    )
 
-prod_model = joblib.load(PROD_MODEL_PATH)
-prod_encoder = joblib.load(PROD_ENCODER_PATH)
+    input_data = np.hstack([
+        subject_encoded,
+        np.array([
+            [
+                request.eic_workload,
+                avg_duration
+            ]
+        ])
+    ])
 
-PROD_MODEL_VERSION = "rf4_v1"
+    prediction = rf1_model.predict(input_data)[0]
+
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": MODEL_VERSION
+    }
+
+
+# ============================================================
+# RF4: PRODUCTION
+# ============================================================
+
+PRODUCTION_MODEL_PATH = Path("models/production_model.pkl")
+PRODUCTION_ENCODER_PATH = Path("models/production_subject_encoder.pkl")
+
+PRODUCTION_MODEL_VERSION = "rf4_v1"
+
+production_model = None
+production_encoder = None
+
+if (
+    PRODUCTION_MODEL_PATH.exists()
+    and PRODUCTION_ENCODER_PATH.exists()
+):
+    production_model = joblib.load(PRODUCTION_MODEL_PATH)
+    production_encoder = joblib.load(PRODUCTION_ENCODER_PATH)
+
 
 class ProductionPredictRequest(BaseModel):
-    subject_area: str
-    number_of_pages: int = Field(ge=1)
-    twg_copyeditor_workload: int = Field(ge=0)
-    twg_typesetter_workload: int = Field(ge=0)
-    avg_copyediting_duration: float = Field(ge=0)
-    avg_typesetter_duration: float = Field(ge=0)
-
-class ProductionPredictResponse(BaseModel):
-    predicted_days: float
-    model_version: str
-
-@app.post("/predict/production", response_model=ProductionPredictResponse)
-def predict_production(payload: ProductionPredictRequest):
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = prod_encoder.transform(subject_df)
-
-    numeric = np.array([[
-        payload.number_of_pages,
-        payload.twg_copyeditor_workload,
-        payload.twg_typesetter_workload,
-        payload.avg_copyediting_duration,
-        payload.avg_typesetter_duration
-    ]])
-
-    features = np.hstack([subject_encoded, numeric])
-    predicted_days = float(prod_model.predict(features)[0])
-
-    return ProductionPredictResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=PROD_MODEL_VERSION,
-    )
-
-# -----------------------------
-# RF-2 Peer Review — Early & Recalculation Model Artifacts & Versions
-# -----------------------------
-# Unlike RF-1/RF-4, these are saved as full sklearn Pipelines (the
-# ColumnTransformer/OneHotEncoder is baked in), so no separate encoder
-# file is loaded and no manual encoding is needed at predict time —
-# just build a DataFrame with the same column names used in training
-# (see src/train_rf2_early.py / src/train_rf2_recalculation.py) and
-# call pipeline.predict() directly.
-
-RF2_EARLY_MODEL_PATH = "models/rf2_peer_review_early.joblib"
-RF2_RECALC_MODEL_PATH = "models/rf2_peer_review_recalculation.joblib"
-
-rf2_early_pipeline = joblib.load(RF2_EARLY_MODEL_PATH)
-rf2_recalc_pipeline = joblib.load(RF2_RECALC_MODEL_PATH)
-
-RF2_EARLY_MODEL_VERSION = "rf2_early_v1"
-RF2_RECALC_MODEL_VERSION = "rf2_recalc_v1"
-
-
-class PeerReviewEarlyRequest(BaseModel):
     subject_area: str
     page_count: int = Field(ge=1)
 
 
-class PeerReviewEarlyResponse(BaseModel):
-    predicted_days: float
-    model_version: str
+@app.post("/predict/production")
+def predict_production(request: ProductionPredictRequest):
+
+    if production_model is None or production_encoder is None:
+        return {
+            "status": "error",
+            "message": "Production model files are not available."
+        }
+
+    subject_encoded = production_encoder.transform(
+        [[request.subject_area]]
+    )
+
+    input_data = np.hstack([
+        subject_encoded,
+        np.array([
+            [request.page_count]
+        ])
+    ])
+
+    prediction = production_model.predict(input_data)[0]
+
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": PRODUCTION_MODEL_VERSION
+    }
 
 
-@app.post("/predict-peer-review-early", response_model=PeerReviewEarlyResponse)
-def predict_peer_review_early(payload: PeerReviewEarlyRequest):
-    # Same shape as training: a DataFrame with the exact column names
-    # the ColumnTransformer was fit on (subject_area, page_count).
-    X = pd.DataFrame([{
-        "subject_area": payload.subject_area,
-        "page_count": payload.page_count,
-    }])
+# ============================================================
+# RF2: PEER REVIEW EARLY
+# ============================================================
 
-    predicted_days = float(rf2_early_pipeline.predict(X)[0])
+RF2_EARLY_MODEL_PATH = Path(
+    "models/rf2_peer_review_early.joblib"
+)
 
-    return PeerReviewEarlyResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=RF2_EARLY_MODEL_VERSION,
+RF2_RECALC_MODEL_PATH = Path(
+    "models/rf2_peer_review_recalculation.joblib"
+)
+
+RF2_EARLY_VERSION = "rf2_early_v1"
+RF2_RECALC_VERSION = "rf2_recalc_v1"
+
+rf2_early_model = None
+rf2_recalc_model = None
+
+
+if RF2_EARLY_MODEL_PATH.exists():
+    rf2_early_model = joblib.load(
+        RF2_EARLY_MODEL_PATH
     )
 
 
-class PeerReviewRecalcRequest(BaseModel):
+if RF2_RECALC_MODEL_PATH.exists():
+    rf2_recalc_model = joblib.load(
+        RF2_RECALC_MODEL_PATH
+    )
+
+
+class RF2EarlyRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
+
+
+@app.post("/predict-peer-review-early")
+def predict_peer_review_early(
+    request: RF2EarlyRequest
+):
+
+    if rf2_early_model is None:
+        return {
+            "status": "error",
+            "message": "RF2 early model is not available."
+        }
+
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count
+        }
+    ])
+
+    prediction = rf2_early_model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": RF2_EARLY_VERSION
+    }
+
+
+# ============================================================
+# RF2: PEER REVIEW RECALCULATION
+# ============================================================
+
+class RF2RecalculationRequest(BaseModel):
     subject_area: str
     page_count: int = Field(ge=1)
     reviewer_count: int = Field(ge=0)
     reviewer_workload: float = Field(ge=0)
     reviewer_avg_duration: float = Field(ge=0)
-    reviewer_response_rate: float = Field(ge=0)
-    reviewer_subject_match_ratio: float = Field(ge=0)
-
-
-class PeerReviewRecalcResponse(BaseModel):
-    predicted_days: float
-    model_version: str
-
-
-@app.post("/predict-peer-review-recalc", response_model=PeerReviewRecalcResponse)
-def predict_peer_review_recalc(payload: PeerReviewRecalcRequest):
-    # Column order doesn't matter here — the pipeline's ColumnTransformer
-    # selects by name — but every column the training script listed in
-    # CATEGORICAL_FEATURES + NUMERIC_FEATURES must be present.
-    X = pd.DataFrame([{
-        "subject_area": payload.subject_area,
-        "page_count": payload.page_count,
-        "reviewer_count": payload.reviewer_count,
-        "reviewer_workload": payload.reviewer_workload,
-        "reviewer_avg_duration": payload.reviewer_avg_duration,
-        "reviewer_response_rate": payload.reviewer_response_rate,
-        "reviewer_subject_match_ratio": payload.reviewer_subject_match_ratio,
-    }])
-
-    predicted_days = float(rf2_recalc_pipeline.predict(X)[0])
-
-    return PeerReviewRecalcResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=RF2_RECALC_MODEL_VERSION,
+    reviewer_response_rate: float = Field(
+        ge=0,
+        le=1
+    )
+    reviewer_subject_match_ratio: float = Field(
+        ge=0,
+        le=1
     )
 
 
-# -----------------------------
-# Publication Model Artifacts & Version
-# -----------------------------
-# NOTE: models/publication_model.pkl and models/publication_subject_encoder.pkl
-# are NOT present in this checkout. joblib.load() below will raise
-# FileNotFoundError at import time until those two files are added to
-# models/ (or this block is held back until they are trained/committed).
-PUB_MODEL_PATH = "models/publication_model.pkl"
-PUB_ENCODER_PATH = "models/publication_subject_encoder.pkl"
+@app.post("/predict-peer-review-recalc")
+def predict_peer_review_recalculation(
+    request: RF2RecalculationRequest
+):
 
-pub_model = joblib.load(PUB_MODEL_PATH)
-pub_encoder = joblib.load(PUB_ENCODER_PATH)
+    if rf2_recalc_model is None:
+        return {
+            "status": "error",
+            "message": "RF2 recalculation model is not available."
+        }
+
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count,
+            "reviewer_count": request.reviewer_count,
+            "reviewer_workload": request.reviewer_workload,
+            "reviewer_avg_duration": request.reviewer_avg_duration,
+            "reviewer_response_rate":
+                request.reviewer_response_rate,
+            "reviewer_subject_match_ratio":
+                request.reviewer_subject_match_ratio
+        }
+    ])
+
+    prediction = rf2_recalc_model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": RF2_RECALC_VERSION
+    }
+
+
+# ============================================================
+# RF5: PUBLICATION
+# ============================================================
+#
+# Optional model.
+#
+# These files are currently NOT available:
+#
+# models/publication_model.pkl
+# models/publication_subject_encoder.pkl
+#
+# The API should still start without them.
+# ============================================================
+
+PUB_MODEL_PATH = Path(
+    "models/publication_model.pkl"
+)
+
+PUB_ENCODER_PATH = Path(
+    "models/publication_subject_encoder.pkl"
+)
 
 PUB_MODEL_VERSION = "rf5_v1"
 
+pub_model = None
+pub_encoder = None
+
+
+if PUB_MODEL_PATH.exists() and PUB_ENCODER_PATH.exists():
+
+    pub_model = joblib.load(
+        PUB_MODEL_PATH
+    )
+
+    pub_encoder = joblib.load(
+        PUB_ENCODER_PATH
+    )
+
+
 class PublicationPredictRequest(BaseModel):
     subject_area: str
-    number_of_pages: int = Field(ge=1)
-    issue_volume_backlog: int = Field(ge=0)
-    editorial_indexing_staff_workload: int = Field(ge=0)
+    page_count: int = Field(ge=1)
 
-class PublicationPredictResponse(BaseModel):
-    predicted_days: float
-    model_version: str
 
-@app.post("/predict/publication", response_model=PublicationPredictResponse)
-def predict_publication(payload: PublicationPredictRequest):
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = pub_encoder.transform(subject_df)
+@app.post("/predict/publication")
+def predict_publication(
+    request: PublicationPredictRequest
+):
 
-    numeric = np.array([[
-        payload.number_of_pages,
-        payload.issue_volume_backlog,
-        payload.editorial_indexing_staff_workload
-    ]])
+    if pub_model is None or pub_encoder is None:
+        return {
+            "status": "error",
+            "message": (
+                "RF5 publication model is not available yet."
+            )
+        }
 
-    features = np.hstack([subject_encoded, numeric])
-    predicted_days = float(pub_model.predict(features)[0])
-
-    return PublicationPredictResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=PUB_MODEL_VERSION,
+    subject_encoded = pub_encoder.transform(
+        [[request.subject_area]]
     )
+
+    input_data = np.hstack([
+        subject_encoded,
+        np.array([
+            [request.page_count]
+        ])
+    ])
+
+    prediction = pub_model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": PUB_MODEL_VERSION
+    }
