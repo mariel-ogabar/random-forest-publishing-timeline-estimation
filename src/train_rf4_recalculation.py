@@ -33,7 +33,7 @@ CATEGORICAL_FEATURES = [
 ]
 
 NUMERIC_FEATURES = [
-    "number_of_pages",
+    "page_count",
     "twg_copyeditor_workload",
     "twg_typesetter_workload",
     "avg_copyediting_duration",
@@ -63,7 +63,7 @@ before_rows = len(df)
 df = df.dropna(subset=REQUIRED_COLUMNS)
 
 df = df[
-    (df["number_of_pages"] > 0) &
+    (df["page_count"] > 0) &
     (df["twg_copyeditor_workload"] >= 0) &
     (df["twg_typesetter_workload"] >= 0) &
     (df["avg_copyediting_duration"] >= 0) &

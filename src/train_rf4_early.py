@@ -33,7 +33,7 @@ CATEGORICAL_FEATURES = [
 ]
 
 NUMERIC_FEATURES = [
-    "number_of_pages"
+    "page_count"
 ]
 
 FEATURES = CATEGORICAL_FEATURES + NUMERIC_FEATURES
@@ -59,7 +59,7 @@ before_rows = len(df)
 df = df.dropna(subset=REQUIRED_COLUMNS)
 
 df = df[
-    (df["number_of_pages"] > 0) &
+    (df["page_count"] > 0) &
     (df["production_duration_days"] > 0)
 ]
 

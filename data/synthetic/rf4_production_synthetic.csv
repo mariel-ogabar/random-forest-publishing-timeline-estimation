@@ -1,4 +1,4 @@
-manuscript_id,subject_area,number_of_pages,twg_copyeditor_workload,twg_typesetter_workload,avg_copyediting_duration,avg_typesetter_duration,production_duration_days
+manuscript_id,subject_area,page_count,twg_copyeditor_workload,twg_typesetter_workload,avg_copyediting_duration,avg_typesetter_duration,production_duration_days
 M-0001,Home Economics,5,1,3,4.84,3.48,8.67
 M-0002,Science and Technology,15,1,3,7.19,4.4,9.9
 M-0003,Information and Communications Technology,22,2,1,5.84,4.48,10.59

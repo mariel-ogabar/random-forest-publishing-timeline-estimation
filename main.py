@@ -55,7 +55,8 @@ def health():
         "rf3_recalc_loaded": rf3_recalc_model is not None,
         "rf4_early_loaded": rf4_early_model is not None,
         "rf4_recalc_loaded": rf4_recalc_model is not None,
-        "rf5_loaded": pub_model is not None,
+        "rf5_early_loaded": rf5_early_model is not None,
+        "rf5_recalc_loaded": rf5_recalc_model is not None,
     }
 
 
@@ -416,52 +417,76 @@ def predict_revision_recalc(
 
 
 # ============================================================
-# RF5: PUBLICATION
-# ============================================================
-#
-# Optional model.
-#
-# These files are currently NOT available:
-#
-# models/publication_model.pkl
-# models/publication_subject_encoder.pkl
-#
-# The API should still start without them.
+# RF5: PUBLICATION (EARLY & RECALCULATION)
 # ============================================================
 
-PUB_MODEL_PATH = "models/publication_model.pkl"
-PUB_ENCODER_PATH = "models/publication_subject_encoder.pkl"
+RF5_EARLY_MODEL_PATH = Path("models/rf5_publication_early.joblib")
+RF5_RECALC_MODEL_PATH = Path("models/rf5_publication_recalculation.joblib")
 
-pub_model = joblib.load(PUB_MODEL_PATH)
-pub_encoder = joblib.load(PUB_ENCODER_PATH)
+RF5_EARLY_VERSION = "rf5_early_v1"
+RF5_RECALC_VERSION = "rf5_recalc_v1"
 
-PUB_MODEL_VERSION = "rf5_v1"
+rf5_early_model = None
+rf5_recalc_model = None
 
-class PublicationPredictRequest(BaseModel):
+if RF5_EARLY_MODEL_PATH.exists():
+    rf5_early_model = joblib.load(RF5_EARLY_MODEL_PATH)
+
+if RF5_RECALC_MODEL_PATH.exists():
+    rf5_recalc_model = joblib.load(RF5_RECALC_MODEL_PATH)
+
+
+class RF5EarlyRequest(BaseModel):
     subject_area: str
-    number_of_pages: int = Field(ge=1)
+    page_count: int = Field(ge=1)
+
+
+@app.post("/predict-publication-early")
+def predict_publication_early(request: RF5EarlyRequest):
+    if rf5_early_model is None:
+        return {
+            "status": "error",
+            "message": "RF5 early model is not available."
+        }
+
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count
+    }])
+
+    prediction = rf5_early_model.predict(input_data)[0]
+
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": RF5_EARLY_VERSION
+    }
+
+
+class RF5RecalcRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
     issue_volume_backlog: int = Field(ge=0)
     editorial_indexing_staff_workload: int = Field(ge=0)
 
-class PublicationPredictResponse(BaseModel):
-    predicted_days: float
-    model_version: str
 
-@app.post("/predict/publication", response_model=PublicationPredictResponse)
-def predict_publication(payload: PublicationPredictRequest):
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = pub_encoder.transform(subject_df)
+@app.post("/predict-publication-recalc")
+def predict_publication_recalculation(request: RF5RecalcRequest):
+    if rf5_recalc_model is None:
+        return {
+            "status": "error",
+            "message": "RF5 recalculation model is not available."
+        }
 
-    numeric = np.array([[
-        payload.number_of_pages,
-        payload.issue_volume_backlog,
-        payload.editorial_indexing_staff_workload
-    ]])
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count,
+        "issue_volume_backlog": request.issue_volume_backlog,
+        "editorial_indexing_staff_workload": request.editorial_indexing_staff_workload
+    }])
 
-    features = np.hstack([subject_encoded, numeric])
-    predicted_days = float(pub_model.predict(features)[0])
+    prediction = rf5_recalc_model.predict(input_data)[0]
 
-    return PublicationPredictResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=PUB_MODEL_VERSION,
-    )
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": RF5_RECALC_VERSION
+    }
