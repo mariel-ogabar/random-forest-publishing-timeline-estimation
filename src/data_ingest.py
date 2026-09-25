@@ -2,6 +2,9 @@
 import os
 import requests
 import pandas as pd
+from dotenv import load_dotenv
+
+load_dotenv()
 
 LARAVEL_BASE_URL = os.environ.get("LARAVEL_BASE_URL", "")
 ML_EXPORT_TOKEN = os.environ.get("ML_EXPORT_TOKEN", "")
