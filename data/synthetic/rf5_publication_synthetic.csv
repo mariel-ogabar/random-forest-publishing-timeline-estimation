@@ -1,4 +1,4 @@
-manuscript_id,subject_area,number_of_pages,issue_volume_backlog,editorial_indexing_staff_workload,publication_duration_days
+manuscript_id,subject_area,page_count,issue_volume_backlog,editorial_indexing_staff_workload,publication_duration_days
 M-0001,Home Economics,5,9,5,10.76
 M-0002,Science and Technology,15,9,1,10.0
 M-0003,Information and Communications Technology,22,2,2,9.61
