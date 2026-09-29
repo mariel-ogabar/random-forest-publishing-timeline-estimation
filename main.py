@@ -1,11 +1,96 @@
+import logging
+import os
+import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
+
+from apscheduler.schedulers.background import BackgroundScheduler
+
+from config.feature_manifests import ALL_MODELS
+from registry import registry
+from src.data_ingest import fetch_real_data
+from src.model_cache import LOADED_MODELS, LOADED_VERSIONS, reload_active_models
+from src.orchestrator import run_check_and_retrain_all
+from src.train_candidate import train_and_validate
+
+load_dotenv()
+
+ML_ADMIN_TOKEN = os.environ.get("ML_ADMIN_TOKEN", "")
+
+
+def verify_admin_token(x_ml_admin_token: str = Header(default="")):
+    """Guards /models/train and /models/reload. Uses compare_digest to avoid
+    a timing side-channel on token comparison. If ML_ADMIN_TOKEN isn't set in
+    this process's environment at all, every request is refused (fail closed)
+    rather than silently accepting any/no token."""
+    if not ML_ADMIN_TOKEN or not secrets.compare_digest(x_ml_admin_token, ML_ADMIN_TOKEN):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-ML-Admin-Token header.")
+
+
+# ============================================================
+# SCHEDULER (weekly retrain-check across all 9 models, per
+# retrain_policy.yaml's `scheduled_check`) — started in `lifespan` below.
+#
+# Interval is configurable via RETRAIN_CHECK_INTERVAL_SECONDS purely so it
+# can be verified locally (e.g. set to 15-30s) without waiting a real week
+# for the first fire (see C6 in the rollout checklist). Production should
+# leave this unset, which keeps the default weekly cadence.
+# ============================================================
+
+logger = logging.getLogger("ml_scheduler")
+
+scheduler = BackgroundScheduler()
+
+RETRAIN_CHECK_INTERVAL_SECONDS = int(
+    os.environ.get("RETRAIN_CHECK_INTERVAL_SECONDS", 7 * 24 * 3600)
+)
+
+
+def _scheduled_retrain_job():
+    logger.info("Scheduled retrain check firing...")
+    results = run_check_and_retrain_all()
+    reload_active_models()  # pick up anything the run just activated
+    summary = ", ".join(f"{r['model']}={r['action']}" for r in results)
+    logger.info(f"Scheduled retrain check complete: {summary}")
+    return results
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Fix: sync in-memory models from the registry's ACTIVE rows on every
+    # startup, not just after a training run. Without this, a process
+    # restart (crash, redeploy, --reload picking up a code change) silently
+    # reverted every reloadable model back to whatever sat at its old
+    # hardcoded static path -- completely disconnected from the registry --
+    # while /models/status kept reporting the registry's (correct) active
+    # version regardless. This is exactly the gap that let /predict-*-early
+    # serve a stale model even though the registry already showed a newer
+    # ACTIVE version.
+    startup_reload = reload_active_models()
+    logger.info(f"Startup model sync from registry: {startup_reload}")
+
+    scheduler.add_job(
+        _scheduled_retrain_job,
+        trigger="interval",
+        seconds=RETRAIN_CHECK_INTERVAL_SECONDS,
+        id="weekly_retrain_check",
+        replace_existing=True,
+    )
+    scheduler.start()
+    logger.info(
+        f"Scheduler started — retrain check every {RETRAIN_CHECK_INTERVAL_SECONDS}s "
+        f"(next run: {scheduler.get_job('weekly_retrain_check').next_run_time})."
+    )
+    yield
+    scheduler.shutdown(wait=False)
 
 
 # ============================================================
@@ -14,12 +99,15 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(
     title="MANUSIGHT ML Service",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 
 # ============================================================
 # RF1: INITIAL ASSESSMENT
+# (Unchanged — RF1 is intentionally excluded from the registry-backed
+# reload path; see src/model_cache.py's RELOADABLE_MODELS comment.)
 # ============================================================
 
 RF1_MODEL_PATH = Path("models/rf1_initial_assessment.pkl")
@@ -49,14 +137,14 @@ def health():
         "status": "ok",
         "model_version": MODEL_VERSION,
         "rf1_loaded": rf1_model is not None,
-        "rf2_early_loaded": rf2_early_model is not None,
-        "rf2_recalc_loaded": rf2_recalc_model is not None,
-        "rf3_early_loaded": rf3_early_model is not None,
-        "rf3_recalc_loaded": rf3_recalc_model is not None,
-        "rf4_early_loaded": rf4_early_model is not None,
-        "rf4_recalc_loaded": rf4_recalc_model is not None,
-        "rf5_early_loaded": rf5_early_model is not None,
-        "rf5_recalc_loaded": rf5_recalc_model is not None,
+        "rf2_early_loaded": LOADED_MODELS.get("rf2_early") is not None,
+        "rf2_recalc_loaded": LOADED_MODELS.get("rf2_recalc") is not None,
+        "rf3_early_loaded": LOADED_MODELS.get("rf3_early") is not None,
+        "rf3_recalc_loaded": LOADED_MODELS.get("rf3_recalc") is not None,
+        "rf4_early_loaded": LOADED_MODELS.get("rf4_early") is not None,
+        "rf4_recalc_loaded": LOADED_MODELS.get("rf4_recalc") is not None,
+        "rf5_early_loaded": LOADED_MODELS.get("rf5_early") is not None,
+        "rf5_recalc_loaded": LOADED_MODELS.get("rf5_recalc") is not None,
     }
 
 
@@ -101,22 +189,6 @@ def predict(request: PredictRequest):
 # RF4: PRODUCTION (EARLY & RECALCULATION)
 # ============================================================
 
-RF4_EARLY_MODEL_PATH = Path("models/rf4_production_early.joblib")
-RF4_RECALC_MODEL_PATH = Path("models/rf4_production_recalculation.joblib")
-
-RF4_EARLY_VERSION = "rf4_early_v1"
-RF4_RECALC_VERSION = "rf4_recalc_v1"
-
-rf4_early_model = None
-rf4_recalc_model = None
-
-if RF4_EARLY_MODEL_PATH.exists():
-    rf4_early_model = joblib.load(RF4_EARLY_MODEL_PATH)
-
-if RF4_RECALC_MODEL_PATH.exists():
-    rf4_recalc_model = joblib.load(RF4_RECALC_MODEL_PATH)
-
-
 class RF4EarlyRequest(BaseModel):
     subject_area: str
     page_count: int = Field(ge=1)
@@ -124,7 +196,8 @@ class RF4EarlyRequest(BaseModel):
 
 @app.post("/predict-production-early")
 def predict_production_early(request: RF4EarlyRequest):
-    if rf4_early_model is None:
+    model = LOADED_MODELS.get("rf4_early")
+    if model is None:
         return {
             "status": "error",
             "message": "RF4 early model is not available."
@@ -135,11 +208,11 @@ def predict_production_early(request: RF4EarlyRequest):
         "page_count": request.page_count
     }])
 
-    prediction = rf4_early_model.predict(input_data)[0]
+    prediction = model.predict(input_data)[0]
 
     return {
         "predicted_duration_days": round(float(prediction), 2),
-        "model_version": RF4_EARLY_VERSION
+        "model_version": LOADED_VERSIONS.get("rf4_early", "unknown")
     }
 
 
@@ -154,7 +227,8 @@ class RF4RecalcRequest(BaseModel):
 
 @app.post("/predict-production-recalc")
 def predict_production_recalculation(request: RF4RecalcRequest):
-    if rf4_recalc_model is None:
+    model = LOADED_MODELS.get("rf4_recalc")
+    if model is None:
         return {
             "status": "error",
             "message": "RF4 recalculation model is not available."
@@ -169,44 +243,17 @@ def predict_production_recalculation(request: RF4RecalcRequest):
         "avg_typesetter_duration": request.avg_typesetter_duration
     }])
 
-    prediction = rf4_recalc_model.predict(input_data)[0]
+    prediction = model.predict(input_data)[0]
 
     return {
         "predicted_duration_days": round(float(prediction), 2),
-        "model_version": RF4_RECALC_VERSION
+        "model_version": LOADED_VERSIONS.get("rf4_recalc", "unknown")
     }
 
 
 # ============================================================
 # RF2: PEER REVIEW EARLY
 # ============================================================
-
-RF2_EARLY_MODEL_PATH = Path(
-    "models/rf2_peer_review_early.joblib"
-)
-
-RF2_RECALC_MODEL_PATH = Path(
-    "models/rf2_peer_review_recalculation.joblib"
-)
-
-RF2_EARLY_VERSION = "rf2_early_v1"
-RF2_RECALC_VERSION = "rf2_recalc_v1"
-
-rf2_early_model = None
-rf2_recalc_model = None
-
-
-if RF2_EARLY_MODEL_PATH.exists():
-    rf2_early_model = joblib.load(
-        RF2_EARLY_MODEL_PATH
-    )
-
-
-if RF2_RECALC_MODEL_PATH.exists():
-    rf2_recalc_model = joblib.load(
-        RF2_RECALC_MODEL_PATH
-    )
-
 
 class RF2EarlyRequest(BaseModel):
     subject_area: str
@@ -217,8 +264,8 @@ class RF2EarlyRequest(BaseModel):
 def predict_peer_review_early(
     request: RF2EarlyRequest
 ):
-
-    if rf2_early_model is None:
+    model = LOADED_MODELS.get("rf2_early")
+    if model is None:
         return {
             "status": "error",
             "message": "RF2 early model is not available."
@@ -231,7 +278,7 @@ def predict_peer_review_early(
         }
     ])
 
-    prediction = rf2_early_model.predict(
+    prediction = model.predict(
         input_data
     )[0]
 
@@ -240,7 +287,7 @@ def predict_peer_review_early(
             float(prediction),
             2
         ),
-        "model_version": RF2_EARLY_VERSION
+        "model_version": LOADED_VERSIONS.get("rf2_early", "unknown")
     }
 
 
@@ -268,8 +315,8 @@ class RF2RecalculationRequest(BaseModel):
 def predict_peer_review_recalculation(
     request: RF2RecalculationRequest
 ):
-
-    if rf2_recalc_model is None:
+    model = LOADED_MODELS.get("rf2_recalc")
+    if model is None:
         return {
             "status": "error",
             "message": "RF2 recalculation model is not available."
@@ -289,7 +336,7 @@ def predict_peer_review_recalculation(
         }
     ])
 
-    prediction = rf2_recalc_model.predict(
+    prediction = model.predict(
         input_data
     )[0]
 
@@ -298,40 +345,13 @@ def predict_peer_review_recalculation(
             float(prediction),
             2
         ),
-        "model_version": RF2_RECALC_VERSION
+        "model_version": LOADED_VERSIONS.get("rf2_recalc", "unknown")
     }
 
 
 # ============================================================
 # RF3: REVISION EARLY
 # ============================================================
-
-RF3_EARLY_MODEL_PATH = Path(
-    "models/rf3_revision_early.joblib"
-)
-
-RF3_RECALC_MODEL_PATH = Path(
-    "models/rf3_revision.joblib"
-)
-
-RF3_EARLY_VERSION = "rf3_v1_early"
-RF3_RECALC_VERSION = "rf3_v1_recalc"
-
-rf3_early_model = None
-rf3_recalc_model = None
-
-
-if RF3_EARLY_MODEL_PATH.exists():
-    rf3_early_model = joblib.load(
-        RF3_EARLY_MODEL_PATH
-    )
-
-
-if RF3_RECALC_MODEL_PATH.exists():
-    rf3_recalc_model = joblib.load(
-        RF3_RECALC_MODEL_PATH
-    )
-
 
 class RF3EarlyRequest(BaseModel):
     subject_area: str
@@ -342,8 +362,8 @@ class RF3EarlyRequest(BaseModel):
 def predict_revision_early(
     request: RF3EarlyRequest
 ):
-
-    if rf3_early_model is None:
+    model = LOADED_MODELS.get("rf3_early")
+    if model is None:
         return {
             "status": "error",
             "message": "RF3 early model is not available."
@@ -356,7 +376,7 @@ def predict_revision_early(
         }
     ])
 
-    prediction = rf3_early_model.predict(
+    prediction = model.predict(
         input_data
     )[0]
 
@@ -365,7 +385,7 @@ def predict_revision_early(
             float(prediction),
             2
         ),
-        "model_version": RF3_EARLY_VERSION
+        "model_version": LOADED_VERSIONS.get("rf3_early", "unknown")
     }
 
 
@@ -385,8 +405,8 @@ class RF3RecalcRequest(BaseModel):
 def predict_revision_recalc(
     request: RF3RecalcRequest
 ):
-
-    if rf3_recalc_model is None:
+    model = LOADED_MODELS.get("rf3_recalc")
+    if model is None:
         return {
             "status": "error",
             "message": "RF3 recalculation model is not available."
@@ -403,7 +423,7 @@ def predict_revision_recalc(
         }
     ])
 
-    prediction = rf3_recalc_model.predict(
+    prediction = model.predict(
         input_data
     )[0]
 
@@ -412,29 +432,13 @@ def predict_revision_recalc(
             float(prediction),
             2
         ),
-        "model_version": RF3_RECALC_VERSION
+        "model_version": LOADED_VERSIONS.get("rf3_recalc", "unknown")
     }
 
 
 # ============================================================
 # RF5: PUBLICATION (EARLY & RECALCULATION)
 # ============================================================
-
-RF5_EARLY_MODEL_PATH = Path("models/rf5_publication_early.joblib")
-RF5_RECALC_MODEL_PATH = Path("models/rf5_publication_recalculation.joblib")
-
-RF5_EARLY_VERSION = "rf5_early_v1"
-RF5_RECALC_VERSION = "rf5_recalc_v1"
-
-rf5_early_model = None
-rf5_recalc_model = None
-
-if RF5_EARLY_MODEL_PATH.exists():
-    rf5_early_model = joblib.load(RF5_EARLY_MODEL_PATH)
-
-if RF5_RECALC_MODEL_PATH.exists():
-    rf5_recalc_model = joblib.load(RF5_RECALC_MODEL_PATH)
-
 
 class RF5EarlyRequest(BaseModel):
     subject_area: str
@@ -443,7 +447,8 @@ class RF5EarlyRequest(BaseModel):
 
 @app.post("/predict-publication-early")
 def predict_publication_early(request: RF5EarlyRequest):
-    if rf5_early_model is None:
+    model = LOADED_MODELS.get("rf5_early")
+    if model is None:
         return {
             "status": "error",
             "message": "RF5 early model is not available."
@@ -454,11 +459,11 @@ def predict_publication_early(request: RF5EarlyRequest):
         "page_count": request.page_count
     }])
 
-    prediction = rf5_early_model.predict(input_data)[0]
+    prediction = model.predict(input_data)[0]
 
     return {
         "predicted_duration_days": round(float(prediction), 2),
-        "model_version": RF5_EARLY_VERSION
+        "model_version": LOADED_VERSIONS.get("rf5_early", "unknown")
     }
 
 
@@ -471,7 +476,8 @@ class RF5RecalcRequest(BaseModel):
 
 @app.post("/predict-publication-recalc")
 def predict_publication_recalculation(request: RF5RecalcRequest):
-    if rf5_recalc_model is None:
+    model = LOADED_MODELS.get("rf5_recalc")
+    if model is None:
         return {
             "status": "error",
             "message": "RF5 recalculation model is not available."
@@ -484,9 +490,53 @@ def predict_publication_recalculation(request: RF5RecalcRequest):
         "editorial_indexing_staff_workload": request.editorial_indexing_staff_workload
     }])
 
-    prediction = rf5_recalc_model.predict(input_data)[0]
+    prediction = model.predict(input_data)[0]
 
     return {
         "predicted_duration_days": round(float(prediction), 2),
-        "model_version": RF5_RECALC_VERSION
+        "model_version": LOADED_VERSIONS.get("rf5_recalc", "unknown")
     }
+
+# ============================================================
+# MODEL REGISTRY ENDPOINTS (Step A10)
+# ============================================================
+
+
+@app.get("/models/status")
+def models_status():
+    """Polled by Laravel's MlPredictionService (Step B5) to decide, per
+    model, whether to call this service or fall back to the historical
+    baseline. Backed entirely by the registry -- reflects whatever is
+    currently marked ACTIVE, whether or not it has been hot-reloaded yet."""
+    return registry.status_report()
+
+
+@app.post("/models/train/{model_name}")
+def models_train(model_name: str, _: None = Depends(verify_admin_token)):
+    """On-demand retrain-check for one model (admin-token protected) -- for
+    manual runs and the capstone demo, distinct from the weekly scheduled
+    job. Pulls fresh real data from Laravel's export endpoint, then runs
+    the same train_and_validate() path the scheduler uses, so results are
+    directly comparable."""
+    if model_name not in ALL_MODELS:
+        raise HTTPException(status_code=404, detail=f"Unknown model '{model_name}'. Valid: {ALL_MODELS}")
+
+    try:
+        real_df = fetch_real_data(model_name)
+        result = train_and_validate(model_name, real_df)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"{type(e).__name__}: {e}")
+
+    if result.get("action") == "activated":
+        reload_active_models()
+
+    return result
+
+
+@app.post("/models/reload")
+def models_reload(_: None = Depends(verify_admin_token)):
+    """Manually re-syncs in-memory models from the registry's current ACTIVE
+    rows, without training anything. Useful right after a manual DB edit to
+    the registry, or to confirm reload works before trusting the scheduler
+    to do it automatically post-retrain."""
+    return reload_active_models()

@@ -100,13 +100,20 @@ def reject(model_name: str, version: str):
 
 
 def status_report() -> dict:
-    """Used by GET /models/status."""
+    """Used by GET /models/status. `READY` means the active version was both
+    trained AND validated against enough real data to meet its own policy
+    floor (see eligibility.is_ready_for_production) — not merely "a file
+    exists". Deferred import avoids a circular import with eligibility.py,
+    which itself imports `registry` at module load time; safe here since
+    status_report() only runs after both modules are fully loaded."""
     from config.feature_manifests import ALL_MODELS
+    from src.eligibility import is_ready_for_production
     report = {}
     for name in ALL_MODELS:
         active = get_active(name)
+        ready = bool(active) and is_ready_for_production(name, active["real_record_count"])
         report[name] = {
-            "status": "READY" if active else "NOT_READY",
+            "status": "READY" if ready else "NOT_READY",
             "active_version": active["version"] if active else None,
             "mae": active["mae"] if active else None,
             "rmse": active["rmse"] if active else None,

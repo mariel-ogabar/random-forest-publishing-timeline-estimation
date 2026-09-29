@@ -4,6 +4,8 @@ import requests
 import pandas as pd
 from dotenv import load_dotenv
 
+from config.feature_manifests import MANIFESTS
+
 load_dotenv()
 
 LARAVEL_BASE_URL = os.environ.get("LARAVEL_BASE_URL", "")
@@ -33,5 +35,15 @@ def fetch_real_data(model_name: str) -> pd.DataFrame:
     resp.raise_for_status()
     rows = resp.json()["data"]
     df = pd.DataFrame(rows)
+
+    # MlExportController always names the label column "target" — a
+    # deliberately generic export contract. build_dataset()/required_columns()
+    # expect the model-specific name from feature_manifests.py (e.g.
+    # "peer_review_duration_days" for rf2_early), so rename here, at the one
+    # place real data enters the pipeline, rather than baking a model-specific
+    # name into the export endpoint or into train_candidate.py.
+    if "target" in df.columns:
+        df = df.rename(columns={"target": MANIFESTS[model_name]["target"]})
+
     df["__source"] = "real"
     return df
