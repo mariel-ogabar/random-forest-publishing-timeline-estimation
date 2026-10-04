@@ -24,7 +24,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m venv antenv
+          python -m venv --copies antenv
           source antenv/bin/activate
           pip install --upgrade pip
           pip install -r requirements.txt
@@ -35,7 +35,7 @@ jobs:
           name: python-app
           path: |
             .
-            !antenv/
+            antenv/
 
   deploy:
     runs-on: ubuntu-latest
@@ -53,4 +53,3 @@ jobs:
           app-name: 'ManuSight-ml-api-dev'
           publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE }}
           slot-name: 'Production'
-          
