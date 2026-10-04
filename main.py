@@ -34,6 +34,13 @@ MODEL_VERSION = "rf1_v2"
 AVG_EIC_DURATION_FALLBACK = 3.737
 
 app = FastAPI(title="MANUSIGHT ML Service")
+@app.get("/")
+def root():
+    return {
+        "service": "MANUSIGHT ML Service",
+        "status": "online",
+        "docs_url": "/docs"
+    }
 
 
 class PredictRequest(BaseModel):
