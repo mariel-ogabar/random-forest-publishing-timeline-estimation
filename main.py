@@ -213,15 +213,19 @@ def predict_peer_review_recalc(payload: PeerReviewRecalcRequest):
 # -----------------------------
 # Publication Model Artifacts & Version
 # -----------------------------
-# NOTE: models/publication_model.pkl and models/publication_subject_encoder.pkl
-# are NOT present in this checkout. joblib.load() below will raise
-# FileNotFoundError at import time until those two files are added to
-# models/ (or this block is held back until they are trained/committed).
+import os
+from fastapi import HTTPException
+
 PUB_MODEL_PATH = "models/publication_model.pkl"
 PUB_ENCODER_PATH = "models/publication_subject_encoder.pkl"
 
-pub_model = joblib.load(PUB_MODEL_PATH)
-pub_encoder = joblib.load(PUB_ENCODER_PATH)
+# Safe loading
+if os.path.exists(PUB_MODEL_PATH) and os.path.exists(PUB_ENCODER_PATH):
+    pub_model = joblib.load(PUB_MODEL_PATH)
+    pub_encoder = joblib.load(PUB_ENCODER_PATH)
+else:
+    pub_model = None
+    pub_encoder = None
 
 PUB_MODEL_VERSION = "rf5_v1"
 
@@ -237,6 +241,12 @@ class PublicationPredictResponse(BaseModel):
 
 @app.post("/predict/publication", response_model=PublicationPredictResponse)
 def predict_publication(payload: PublicationPredictRequest):
+    if pub_model is None or pub_encoder is None:
+        raise HTTPException(
+            status_code=503, 
+            detail="Publication model artifacts are not yet deployed or available."
+        )
+
     subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
     subject_encoded = pub_encoder.transform(subject_df)
 
