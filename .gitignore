@@ -18,5 +18,3 @@ env/
 # OS
 .DS_Store
 Thumbs.db
-
-registry/model_registry.db
