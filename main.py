@@ -1,39 +1,129 @@
-import numpy as np
-import pandas as pd
-import joblib
-
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+import logging
+import os
+import secrets
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
-# -----------------------------
-# 1. Load model + encoder once at startup
-# -----------------------------
-# Matches the artifacts produced by src/train_rf1.py. Both are retrained
-# on 3 features only (subject_area, eic_workload, avg_eic_duration) —
-# completeness_flag was dropped since Laravel has no way to compute it
-# yet. If these are ever retrained on a different feature set, bump
-# MlPrediction::RF1_MODEL_VERSION on the Laravel side to match.
+import joblib
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
 
-MODEL_PATH = "models/rf1_initial_assessment.pkl"
-ENCODER_PATH = "models/rf1_subject_encoder.pkl"
+from apscheduler.schedulers.background import BackgroundScheduler
 
-model = joblib.load(MODEL_PATH)
-encoder = joblib.load(ENCODER_PATH)
+from config.feature_manifests import ALL_MODELS
+from registry import registry
+from src.data_ingest import fetch_real_data
+from src.model_cache import LOADED_MODELS, LOADED_VERSIONS, reload_active_models
+from src.orchestrator import run_check_and_retrain_all
+from src.train_candidate import train_and_validate
+
+load_dotenv()
+
+ML_ADMIN_TOKEN = os.environ.get("ML_ADMIN_TOKEN", "")
+
+
+def verify_admin_token(x_ml_admin_token: str = Header(default="")):
+    """Guards /models/train and /models/reload. Uses compare_digest to avoid
+    a timing side-channel on token comparison. If ML_ADMIN_TOKEN isn't set in
+    this process's environment at all, every request is refused (fail closed)
+    rather than silently accepting any/no token."""
+    if not ML_ADMIN_TOKEN or not secrets.compare_digest(x_ml_admin_token, ML_ADMIN_TOKEN):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-ML-Admin-Token header.")
+
+
+# ============================================================
+# SCHEDULER (weekly retrain-check across all 9 models, per
+# retrain_policy.yaml's `scheduled_check`) — started in `lifespan` below.
+#
+# Interval is configurable via RETRAIN_CHECK_INTERVAL_SECONDS purely so it
+# can be verified locally (e.g. set to 15-30s) without waiting a real week
+# for the first fire (see C6 in the rollout checklist). Production should
+# leave this unset, which keeps the default weekly cadence.
+# ============================================================
+
+logger = logging.getLogger("ml_scheduler")
+
+scheduler = BackgroundScheduler()
+
+RETRAIN_CHECK_INTERVAL_SECONDS = int(
+    os.environ.get("RETRAIN_CHECK_INTERVAL_SECONDS", 7 * 24 * 3600)
+)
+
+
+def _scheduled_retrain_job():
+    logger.info("Scheduled retrain check firing...")
+    results = run_check_and_retrain_all()
+    reload_active_models()  # pick up anything the run just activated
+    summary = ", ".join(f"{r['model']}={r['action']}" for r in results)
+    logger.info(f"Scheduled retrain check complete: {summary}")
+    return results
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Fix: sync in-memory models from the registry's ACTIVE rows on every
+    # startup, not just after a training run. Without this, a process
+    # restart (crash, redeploy, --reload picking up a code change) silently
+    # reverted every reloadable model back to whatever sat at its old
+    # hardcoded static path -- completely disconnected from the registry --
+    # while /models/status kept reporting the registry's (correct) active
+    # version regardless. This is exactly the gap that let /predict-*-early
+    # serve a stale model even though the registry already showed a newer
+    # ACTIVE version.
+    startup_reload = reload_active_models()
+    logger.info(f"Startup model sync from registry: {startup_reload}")
+
+    scheduler.add_job(
+        _scheduled_retrain_job,
+        trigger="interval",
+        seconds=RETRAIN_CHECK_INTERVAL_SECONDS,
+        id="weekly_retrain_check",
+        replace_existing=True,
+    )
+    scheduler.start()
+    logger.info(
+        f"Scheduler started — retrain check every {RETRAIN_CHECK_INTERVAL_SECONDS}s "
+        f"(next run: {scheduler.get_job('weekly_retrain_check').next_run_time})."
+    )
+    yield
+    scheduler.shutdown(wait=False)
+
+
+# ============================================================
+# APP
+# ============================================================
+
+app = FastAPI(
+    title="MANUSIGHT ML Service",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+# ============================================================
+# RF1: INITIAL ASSESSMENT
+# (Unchanged — RF1 is intentionally excluded from the registry-backed
+# reload path; see src/model_cache.py's RELOADABLE_MODELS comment.)
+# ============================================================
+
+RF1_MODEL_PATH = Path("models/rf1_initial_assessment.pkl")
+RF1_ENCODER_PATH = Path("models/rf1_subject_encoder.pkl")
 
 MODEL_VERSION = "rf1_v2"
-
-# Training-set mean of avg_eic_duration (rf1_initial_assessment_synthetic.csv,
-# 1000 rows, no nulls). Used only as a fallback when Laravel sends null —
-# which happens for an EIC with no closed initial_assessment manuscripts
-# yet (MlPrediction::avg_eic_duration is a whereNotNull()->avg(), which
-# returns null with zero matching rows). RandomForestRegressor can't
-# accept NaN directly, so a null has to become *some* number; using the
-# training mean is a neutral placeholder rather than 0, which would look
-# like an unrealistically fast EIC and skew the prediction low.
 AVG_EIC_DURATION_FALLBACK = 3.737
 
-app = FastAPI(title="MANUSIGHT ML Service")
+
+rf1_model = None
+rf1_encoder = None
+
+if RF1_MODEL_PATH.exists() and RF1_ENCODER_PATH.exists():
+    rf1_model = joblib.load(RF1_MODEL_PATH)
+    rf1_encoder = joblib.load(RF1_ENCODER_PATH)
+
 @app.get("/")
 def root():
     return {
@@ -49,224 +139,412 @@ class PredictRequest(BaseModel):
     avg_eic_duration: Optional[float] = Field(default=None, ge=0)
 
 
-class PredictResponse(BaseModel):
-    predicted_days: float
-    model_version: str
-    used_avg_eic_duration_fallback: bool
-
-
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_version": MODEL_VERSION}
+    return {
+        "status": "ok",
+        "model_version": MODEL_VERSION,
+        "rf1_loaded": rf1_model is not None,
+        "rf2_early_loaded": LOADED_MODELS.get("rf2_early") is not None,
+        "rf2_recalc_loaded": LOADED_MODELS.get("rf2_recalc") is not None,
+        "rf3_early_loaded": LOADED_MODELS.get("rf3_early") is not None,
+        "rf3_recalc_loaded": LOADED_MODELS.get("rf3_recalc") is not None,
+        "rf4_early_loaded": LOADED_MODELS.get("rf4_early") is not None,
+        "rf4_recalc_loaded": LOADED_MODELS.get("rf4_recalc") is not None,
+        "rf5_early_loaded": LOADED_MODELS.get("rf5_early") is not None,
+        "rf5_recalc_loaded": LOADED_MODELS.get("rf5_recalc") is not None,
+    }
 
 
-@app.post("/predict", response_model=PredictResponse)
-def predict(payload: PredictRequest):
-    avg_eic_duration = payload.avg_eic_duration
-    used_fallback = avg_eic_duration is None
+@app.post("/predict")
+def predict(request: PredictRequest):
 
-    if used_fallback:
-        avg_eic_duration = AVG_EIC_DURATION_FALLBACK
+    if rf1_model is None or rf1_encoder is None:
+        return {
+            "status": "error",
+            "message": "RF1 model files are not available."
+        }
 
-    # Same shape as training: encoder was fit on a DataFrame with a
-    # named "subject_area" column, so transform() needs one too (a plain
-    # list works but triggers a sklearn feature-names mismatch warning).
-    # Unknown subject areas are handled via handle_unknown="ignore"
-    # (encoded as all-zeros) rather than raising.
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = encoder.transform(subject_df)
-
-    numeric = np.array([[payload.eic_workload, avg_eic_duration]])
-
-    features = np.hstack([subject_encoded, numeric])
-
-    predicted_days = float(model.predict(features)[0])
-
-    return PredictResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=MODEL_VERSION,
-        used_avg_eic_duration_fallback=used_fallback,
+    avg_duration = (
+        request.avg_eic_duration
+        if request.avg_eic_duration is not None
+        else AVG_EIC_DURATION_FALLBACK
     )
 
-# -----------------------------
-# Production Model Artifacts & Version
-# -----------------------------
-PROD_MODEL_PATH = "models/production_model.pkl"
-PROD_ENCODER_PATH = "models/production_subject_encoder.pkl"
+    subject_encoded = rf1_encoder.transform(
+        [[request.subject_area]]
+    )
 
-prod_model = joblib.load(PROD_MODEL_PATH)
-prod_encoder = joblib.load(PROD_ENCODER_PATH)
+    input_data = np.hstack([
+        subject_encoded,
+        np.array([
+            [
+                request.eic_workload,
+                avg_duration
+            ]
+        ])
+    ])
 
-PROD_MODEL_VERSION = "rf4_v1"
+    prediction = rf1_model.predict(input_data)[0]
 
-class ProductionPredictRequest(BaseModel):
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": MODEL_VERSION
+    }
+
+
+# ============================================================
+# RF4: PRODUCTION (EARLY & RECALCULATION)
+# ============================================================
+
+class RF4EarlyRequest(BaseModel):
     subject_area: str
-    number_of_pages: int = Field(ge=1)
+    page_count: int = Field(ge=1)
+
+
+@app.post("/predict-production-early")
+def predict_production_early(request: RF4EarlyRequest):
+    model = LOADED_MODELS.get("rf4_early")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF4 early model is not available."
+        }
+
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count
+    }])
+
+    prediction = model.predict(input_data)[0]
+
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": LOADED_VERSIONS.get("rf4_early", "unknown")
+    }
+
+
+class RF4RecalcRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
     twg_copyeditor_workload: int = Field(ge=0)
     twg_typesetter_workload: int = Field(ge=0)
     avg_copyediting_duration: float = Field(ge=0)
     avg_typesetter_duration: float = Field(ge=0)
 
-class ProductionPredictResponse(BaseModel):
-    predicted_days: float
-    model_version: str
 
-@app.post("/predict/production", response_model=ProductionPredictResponse)
-def predict_production(payload: ProductionPredictRequest):
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = prod_encoder.transform(subject_df)
+@app.post("/predict-production-recalc")
+def predict_production_recalculation(request: RF4RecalcRequest):
+    model = LOADED_MODELS.get("rf4_recalc")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF4 recalculation model is not available."
+        }
 
-    numeric = np.array([[
-        payload.number_of_pages,
-        payload.twg_copyeditor_workload,
-        payload.twg_typesetter_workload,
-        payload.avg_copyediting_duration,
-        payload.avg_typesetter_duration
-    ]])
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count,
+        "twg_copyeditor_workload": request.twg_copyeditor_workload,
+        "twg_typesetter_workload": request.twg_typesetter_workload,
+        "avg_copyediting_duration": request.avg_copyediting_duration,
+        "avg_typesetter_duration": request.avg_typesetter_duration
+    }])
 
-    features = np.hstack([subject_encoded, numeric])
-    predicted_days = float(prod_model.predict(features)[0])
+    prediction = model.predict(input_data)[0]
 
-    return ProductionPredictResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=PROD_MODEL_VERSION,
-    )
-
-# -----------------------------
-# RF-2 Peer Review — Early & Recalculation Model Artifacts & Versions
-# -----------------------------
-# Unlike RF-1/RF-4, these are saved as full sklearn Pipelines (the
-# ColumnTransformer/OneHotEncoder is baked in), so no separate encoder
-# file is loaded and no manual encoding is needed at predict time —
-# just build a DataFrame with the same column names used in training
-# (see src/train_rf2_early.py / src/train_rf2_recalculation.py) and
-# call pipeline.predict() directly.
-
-RF2_EARLY_MODEL_PATH = "models/rf2_peer_review_early.joblib"
-RF2_RECALC_MODEL_PATH = "models/rf2_peer_review_recalculation.joblib"
-
-rf2_early_pipeline = joblib.load(RF2_EARLY_MODEL_PATH)
-rf2_recalc_pipeline = joblib.load(RF2_RECALC_MODEL_PATH)
-
-RF2_EARLY_MODEL_VERSION = "rf2_early_v1"
-RF2_RECALC_MODEL_VERSION = "rf2_recalc_v1"
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": LOADED_VERSIONS.get("rf4_recalc", "unknown")
+    }
 
 
-class PeerReviewEarlyRequest(BaseModel):
+# ============================================================
+# RF2: PEER REVIEW EARLY
+# ============================================================
+
+class RF2EarlyRequest(BaseModel):
     subject_area: str
     page_count: int = Field(ge=1)
 
 
-class PeerReviewEarlyResponse(BaseModel):
-    predicted_days: float
-    model_version: str
+@app.post("/predict-peer-review-early")
+def predict_peer_review_early(
+    request: RF2EarlyRequest
+):
+    model = LOADED_MODELS.get("rf2_early")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF2 early model is not available."
+        }
+
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count
+        }
+    ])
+
+    prediction = model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": LOADED_VERSIONS.get("rf2_early", "unknown")
+    }
 
 
-@app.post("/predict-peer-review-early", response_model=PeerReviewEarlyResponse)
-def predict_peer_review_early(payload: PeerReviewEarlyRequest):
-    # Same shape as training: a DataFrame with the exact column names
-    # the ColumnTransformer was fit on (subject_area, page_count).
-    X = pd.DataFrame([{
-        "subject_area": payload.subject_area,
-        "page_count": payload.page_count,
-    }])
+# ============================================================
+# RF2: PEER REVIEW RECALCULATION
+# ============================================================
 
-    predicted_days = float(rf2_early_pipeline.predict(X)[0])
-
-    return PeerReviewEarlyResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=RF2_EARLY_MODEL_VERSION,
-    )
-
-
-class PeerReviewRecalcRequest(BaseModel):
+class RF2RecalculationRequest(BaseModel):
     subject_area: str
     page_count: int = Field(ge=1)
     reviewer_count: int = Field(ge=0)
     reviewer_workload: float = Field(ge=0)
     reviewer_avg_duration: float = Field(ge=0)
-    reviewer_response_rate: float = Field(ge=0)
-    reviewer_subject_match_ratio: float = Field(ge=0)
-
-
-class PeerReviewRecalcResponse(BaseModel):
-    predicted_days: float
-    model_version: str
-
-
-@app.post("/predict-peer-review-recalc", response_model=PeerReviewRecalcResponse)
-def predict_peer_review_recalc(payload: PeerReviewRecalcRequest):
-    # Column order doesn't matter here — the pipeline's ColumnTransformer
-    # selects by name — but every column the training script listed in
-    # CATEGORICAL_FEATURES + NUMERIC_FEATURES must be present.
-    X = pd.DataFrame([{
-        "subject_area": payload.subject_area,
-        "page_count": payload.page_count,
-        "reviewer_count": payload.reviewer_count,
-        "reviewer_workload": payload.reviewer_workload,
-        "reviewer_avg_duration": payload.reviewer_avg_duration,
-        "reviewer_response_rate": payload.reviewer_response_rate,
-        "reviewer_subject_match_ratio": payload.reviewer_subject_match_ratio,
-    }])
-
-    predicted_days = float(rf2_recalc_pipeline.predict(X)[0])
-
-    return PeerReviewRecalcResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=RF2_RECALC_MODEL_VERSION,
+    reviewer_response_rate: float = Field(
+        ge=0,
+        le=1
+    )
+    reviewer_subject_match_ratio: float = Field(
+        ge=0,
+        le=1
     )
 
 
-# -----------------------------
-# Publication Model Artifacts & Version
-# -----------------------------
-import os
-from fastapi import HTTPException
+@app.post("/predict-peer-review-recalc")
+def predict_peer_review_recalculation(
+    request: RF2RecalculationRequest
+):
+    model = LOADED_MODELS.get("rf2_recalc")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF2 recalculation model is not available."
+        }
 
-PUB_MODEL_PATH = "models/publication_model.pkl"
-PUB_ENCODER_PATH = "models/publication_subject_encoder.pkl"
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count,
+            "reviewer_count": request.reviewer_count,
+            "reviewer_workload": request.reviewer_workload,
+            "reviewer_avg_duration": request.reviewer_avg_duration,
+            "reviewer_response_rate":
+                request.reviewer_response_rate,
+            "reviewer_subject_match_ratio":
+                request.reviewer_subject_match_ratio
+        }
+    ])
 
-# Safe loading
-if os.path.exists(PUB_MODEL_PATH) and os.path.exists(PUB_ENCODER_PATH):
-    pub_model = joblib.load(PUB_MODEL_PATH)
-    pub_encoder = joblib.load(PUB_ENCODER_PATH)
-else:
-    pub_model = None
-    pub_encoder = None
+    prediction = model.predict(
+        input_data
+    )[0]
 
-PUB_MODEL_VERSION = "rf5_v1"
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": LOADED_VERSIONS.get("rf2_recalc", "unknown")
+    }
 
-class PublicationPredictRequest(BaseModel):
+
+# ============================================================
+# RF3: REVISION EARLY
+# ============================================================
+
+class RF3EarlyRequest(BaseModel):
     subject_area: str
-    number_of_pages: int = Field(ge=1)
+    page_count: int = Field(ge=1)
+
+
+@app.post("/predict-revision-early")
+def predict_revision_early(
+    request: RF3EarlyRequest
+):
+    model = LOADED_MODELS.get("rf3_early")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF3 early model is not available."
+        }
+
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count
+        }
+    ])
+
+    prediction = model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": LOADED_VERSIONS.get("rf3_early", "unknown")
+    }
+
+
+# ============================================================
+# RF3: REVISION RECALCULATION
+# ============================================================
+
+class RF3RecalcRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
+    revision_type: str
+    peer_review_duration_days: float = Field(ge=0)
+    reviewer_count: int = Field(ge=0)
+
+
+@app.post("/predict-revision-recalc")
+def predict_revision_recalc(
+    request: RF3RecalcRequest
+):
+    model = LOADED_MODELS.get("rf3_recalc")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF3 recalculation model is not available."
+        }
+
+    input_data = pd.DataFrame([
+        {
+            "subject_area": request.subject_area,
+            "page_count": request.page_count,
+            "revision_type": request.revision_type,
+            "peer_review_duration_days":
+                request.peer_review_duration_days,
+            "reviewer_count": request.reviewer_count
+        }
+    ])
+
+    prediction = model.predict(
+        input_data
+    )[0]
+
+    return {
+        "predicted_duration_days": round(
+            float(prediction),
+            2
+        ),
+        "model_version": LOADED_VERSIONS.get("rf3_recalc", "unknown")
+    }
+
+
+# ============================================================
+# RF5: PUBLICATION (EARLY & RECALCULATION)
+# ============================================================
+
+class RF5EarlyRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
+
+
+@app.post("/predict-publication-early")
+def predict_publication_early(request: RF5EarlyRequest):
+    model = LOADED_MODELS.get("rf5_early")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF5 early model is not available."
+        }
+
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count
+    }])
+
+    prediction = model.predict(input_data)[0]
+
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": LOADED_VERSIONS.get("rf5_early", "unknown")
+    }
+
+
+class RF5RecalcRequest(BaseModel):
+    subject_area: str
+    page_count: int = Field(ge=1)
     issue_volume_backlog: int = Field(ge=0)
     editorial_indexing_staff_workload: int = Field(ge=0)
 
-class PublicationPredictResponse(BaseModel):
-    predicted_days: float
-    model_version: str
 
-@app.post("/predict/publication", response_model=PublicationPredictResponse)
-def predict_publication(payload: PublicationPredictRequest):
-    if pub_model is None or pub_encoder is None:
-        raise HTTPException(
-            status_code=503, 
-            detail="Publication model artifacts are not yet deployed or available."
-        )
+@app.post("/predict-publication-recalc")
+def predict_publication_recalculation(request: RF5RecalcRequest):
+    model = LOADED_MODELS.get("rf5_recalc")
+    if model is None:
+        return {
+            "status": "error",
+            "message": "RF5 recalculation model is not available."
+        }
 
-    subject_df = pd.DataFrame([{"subject_area": payload.subject_area}])
-    subject_encoded = pub_encoder.transform(subject_df)
+    input_data = pd.DataFrame([{
+        "subject_area": request.subject_area,
+        "page_count": request.page_count,
+        "issue_volume_backlog": request.issue_volume_backlog,
+        "editorial_indexing_staff_workload": request.editorial_indexing_staff_workload
+    }])
 
-    numeric = np.array([[
-        payload.number_of_pages,
-        payload.issue_volume_backlog,
-        payload.editorial_indexing_staff_workload
-    ]])
+    prediction = model.predict(input_data)[0]
 
-    features = np.hstack([subject_encoded, numeric])
-    predicted_days = float(pub_model.predict(features)[0])
+    return {
+        "predicted_duration_days": round(float(prediction), 2),
+        "model_version": LOADED_VERSIONS.get("rf5_recalc", "unknown")
+    }
 
-    return PublicationPredictResponse(
-        predicted_days=round(predicted_days, 2),
-        model_version=PUB_MODEL_VERSION,
-    )
+# ============================================================
+# MODEL REGISTRY ENDPOINTS (Step A10)
+# ============================================================
+
+
+@app.get("/models/status")
+def models_status():
+    """Polled by Laravel's MlPredictionService (Step B5) to decide, per
+    model, whether to call this service or fall back to the historical
+    baseline. Backed entirely by the registry -- reflects whatever is
+    currently marked ACTIVE, whether or not it has been hot-reloaded yet."""
+    return registry.status_report()
+
+
+@app.post("/models/train/{model_name}")
+def models_train(model_name: str, _: None = Depends(verify_admin_token)):
+    """On-demand retrain-check for one model (admin-token protected) -- for
+    manual runs and the capstone demo, distinct from the weekly scheduled
+    job. Pulls fresh real data from Laravel's export endpoint, then runs
+    the same train_and_validate() path the scheduler uses, so results are
+    directly comparable."""
+    if model_name not in ALL_MODELS:
+        raise HTTPException(status_code=404, detail=f"Unknown model '{model_name}'. Valid: {ALL_MODELS}")
+
+    try:
+        real_df = fetch_real_data(model_name)
+        result = train_and_validate(model_name, real_df)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"{type(e).__name__}: {e}")
+
+    if result.get("action") == "activated":
+        reload_active_models()
+
+    return result
+
+
+@app.post("/models/reload")
+def models_reload(_: None = Depends(verify_admin_token)):
+    """Manually re-syncs in-memory models from the registry's current ACTIVE
+    rows, without training anything. Useful right after a manual DB edit to
+    the registry, or to confirm reload works before trusting the scheduler
+    to do it automatically post-retrain."""
+    return reload_active_models()

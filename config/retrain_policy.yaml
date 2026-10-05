@@ -1,0 +1,41 @@
+# config/retrain_policy.yaml
+#
+# HOW TO TUNE min_new_real_records:
+# Look at how many synthetic rows the model currently trains on
+# (data/synthetic/*.csv row count) — that is roughly how many rows a
+# Random Forest needs to validate reliably for that feature count.
+# - 2-feature early models (RF2/3/4/5 Early)  -> lower floor (20-30)
+# - 5-7 feature recalculation models          -> higher floor (35-50),
+#   more dimensions need more rows to avoid overfitting/noisy validation.
+# min_pct_increase prevents retraining on every single new record once
+# a model is already active: require the real dataset to have grown by
+# this percentage since the last training run before trying again.
+
+defaults:
+  min_pct_increase: 10          # don't retrain unless dataset grew >=10%
+  scheduled_check: weekly       # orchestrator still runs nightly, this
+                                 # just skips models checked too recently
+  acceptance:
+    metric: mae                 # primary metric used to compare candidate vs active
+    max_regression_pct: 0       # candidate MAE must be <= active MAE (0% worse allowed)
+    min_test_rows: 10           # refuse to validate on fewer than this many held-out rows
+
+models:
+  rf1_initial_assessment:
+    min_new_real_records: 30
+  rf2_early:
+    min_new_real_records: 25
+  rf2_recalc:
+    min_new_real_records: 40
+  rf3_early:
+    min_new_real_records: 25
+  rf3_recalc:
+    min_new_real_records: 35
+  rf4_early:
+    min_new_real_records: 25
+  rf4_recalc:
+    min_new_real_records: 40
+  rf5_early:
+    min_new_real_records: 25
+  rf5_recalc:
+    min_new_real_records: 35

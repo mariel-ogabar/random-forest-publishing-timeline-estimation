@@ -6,8 +6,8 @@ import pandas as pd
 # 1. Load trained model
 # -----------------------------
 
-MODEL_PATH = "ml/models/rf1_initial_assessment.pkl"
-ENCODER_PATH = "ml/models/rf1_subject_encoder.pkl"
+MODEL_PATH = "models/rf1_initial_assessment.pkl"
+ENCODER_PATH = "models/rf1_subject_encoder.pkl"
 
 model = joblib.load(MODEL_PATH)
 encoder = joblib.load(ENCODER_PATH)

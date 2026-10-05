@@ -14,7 +14,7 @@ from sklearn.metrics import (
 # 1. Load dataset
 # -----------------------------
 
-DATA_PATH = "ml/data/synthetic/rf1_initial_assessment_synthetic.csv"
+DATA_PATH = "data/synthetic/rf1_initial_assessment_synthetic.csv"
 
 df = pd.read_csv(DATA_PATH)
 
@@ -145,12 +145,12 @@ print(importance_df.to_string(index=False))
 
 joblib.dump(
     model,
-    "ml/models/rf1_initial_assessment.pkl"
+    "models/rf1_initial_assessment.pkl"
 )
 
 joblib.dump(
     encoder,
-    "ml/models/rf1_subject_encoder.pkl"
+    "models/rf1_subject_encoder.pkl"
 )
 
 print("\nModel and encoder saved.")
