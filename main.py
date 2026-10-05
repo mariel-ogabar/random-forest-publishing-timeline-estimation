@@ -124,6 +124,14 @@ if RF1_MODEL_PATH.exists() and RF1_ENCODER_PATH.exists():
     rf1_model = joblib.load(RF1_MODEL_PATH)
     rf1_encoder = joblib.load(RF1_ENCODER_PATH)
 
+@app.get("/")
+def root():
+    return {
+        "service": "MANUSIGHT ML Service",
+        "status": "online",
+        "docs_url": "/docs"
+    }
+
 
 class PredictRequest(BaseModel):
     subject_area: str
