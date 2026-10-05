@@ -51,5 +51,5 @@ jobs:
         uses: azure/webapps-deploy@v3
         with:
           app-name: 'ManuSight-ml-api-dev'
-          publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE }}
+          publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_NEW }}
           slot-name: 'Production'
