@@ -142,3 +142,25 @@ def test_history_is_preserved():
     with sqlite3.connect(registry.DB_PATH) as c:
         n = c.execute("SELECT COUNT(*) FROM model_versions WHERE model_name='rf2_early'").fetchone()[0]
     assert n == 2  # nothing deleted
+
+# ---- Windows-path normalization + R2 floor -------------------------------
+
+def test_backslash_file_path_is_normalized_on_read_and_write():
+    registry.save_version(
+        "rf2_early", "v1", "ACTIVE", "models\\rf2_early\\rf2_early_v1.joblib",
+        ["f1"], 50, 50, 0, 1.0, 1.2, 0.5,
+    )
+    assert registry.get_active("rf2_early")["file_path"] == "models/rf2_early/rf2_early_v1.joblib"
+
+
+def test_legacy_backslash_row_is_repaired_on_read():
+    registry.save_version("rf2_early", "v1", "ACTIVE", "models/x.joblib", ["f1"], 50, 50, 0, 1.0, 1.2, 0.5)
+    with registry._conn() as c:
+        c.execute("UPDATE model_versions SET file_path=?", ("models\\rf2_early\\rf2_early_v3.joblib",))
+    assert registry.get_active("rf2_early")["file_path"] == "models/rf2_early/rf2_early_v3.joblib"
+
+
+def test_candidate_with_nonpositive_r2_rejected_even_if_mae_better():
+    active = {"mae": 2.0, "rmse": 3.0, "r2": 0.1}
+    cand = {"mae": 0.87, "rmse": 1.5, "r2": -0.405}
+    assert not _passes(cand, active, POLICY_STRICT)

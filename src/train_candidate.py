@@ -42,6 +42,10 @@ def _passes(candidate_metrics, active_metrics, policy):
     max_regression = policy["acceptance"]["max_regression_pct"]
     if active_metrics is None:
         return candidate_metrics["r2"] > 0 and candidate_metrics[metric] >= 0
+    # A model that predicts worse than the mean (R2 <= 0) is never acceptable,
+    # even if its MAE happens to beat a weak incumbent.
+    if candidate_metrics["r2"] <= 0:
+        return False
     allowed = active_metrics[metric] * (1 + max_regression / 100)
     return candidate_metrics[metric] <= allowed
 
@@ -96,7 +100,9 @@ def train_and_validate(model_name: str, real_df) -> dict:
 
     out_dir = Path("models") / model_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    file_path = str(out_dir / f"{model_name}_{version}.joblib")
+    # as_posix(): str(Path) yields backslashes on Windows, which then fail to
+    # load on Linux when the registry DB is deployed to Azure.
+    file_path = (out_dir / f"{model_name}_{version}.joblib").as_posix()
     joblib.dump(candidate, file_path)
 
     registry.save_version(

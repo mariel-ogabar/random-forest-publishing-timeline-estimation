@@ -26,6 +26,12 @@ CREATE INDEX IF NOT EXISTS idx_model_status ON model_versions(model_name, status
 """
 
 
+def _norm_path(file_path):
+    """Registry paths must be POSIX-style so a row written on Windows still
+    resolves on Linux (Azure App Service). Backslashes become '/'."""
+    return file_path.replace("\\", "/") if isinstance(file_path, str) else file_path
+
+
 def _conn():
     DB_PATH.parent.mkdir(exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
@@ -55,7 +61,9 @@ def get_active(model_name: str) -> dict | None:
         if row is None:
             return None
         cols = [d[0] for d in c.execute("SELECT * FROM model_versions LIMIT 0").description]
-    return dict(zip(cols, row))
+    record = dict(zip(cols, row))
+    record["file_path"] = _norm_path(record["file_path"])
+    return record
 
 
 def save_version(model_name, version, status, file_path, feature_list,
@@ -68,7 +76,7 @@ def save_version(model_name, version, status, file_path, feature_list,
                 training_record_count, real_record_count, synthetic_record_count,
                 mae, rmse, r2, compared_against, trained_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (model_name, version, status, file_path, json.dumps(feature_list),
+            (model_name, version, status, _norm_path(file_path), json.dumps(feature_list),
              training_record_count, real_record_count, synthetic_record_count,
              mae, rmse, r2, compared_against,
              datetime.now(timezone.utc).isoformat()),
