@@ -17,7 +17,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from config.feature_manifests import ALL_MODELS
 from registry import registry
 from src.data_ingest import fetch_real_data
-from src.model_cache import LOADED_MODELS, LOADED_VERSIONS, reload_active_models
+from src.model_cache import LOADED_MODELS, LOADED_VERSIONS, RELOADABLE_MODELS, reload_active_models
 from src.orchestrator import run_check_and_retrain_all
 from src.train_candidate import train_and_validate
 
@@ -160,10 +160,7 @@ def health():
 def predict(request: PredictRequest):
 
     if rf1_model is None or rf1_encoder is None:
-        return {
-            "status": "error",
-            "message": "RF1 model files are not available."
-        }
+        raise HTTPException(status_code=503, detail="RF1 model files are not available.")
 
     avg_duration = (
         request.avg_eic_duration
@@ -206,10 +203,7 @@ class RF4EarlyRequest(BaseModel):
 def predict_production_early(request: RF4EarlyRequest):
     model = LOADED_MODELS.get("rf4_early")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF4 early model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF4 early model is not available.")
 
     input_data = pd.DataFrame([{
         "subject_area": request.subject_area,
@@ -237,10 +231,7 @@ class RF4RecalcRequest(BaseModel):
 def predict_production_recalculation(request: RF4RecalcRequest):
     model = LOADED_MODELS.get("rf4_recalc")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF4 recalculation model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF4 recalculation model is not available.")
 
     input_data = pd.DataFrame([{
         "subject_area": request.subject_area,
@@ -274,10 +265,7 @@ def predict_peer_review_early(
 ):
     model = LOADED_MODELS.get("rf2_early")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF2 early model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF2 early model is not available.")
 
     input_data = pd.DataFrame([
         {
@@ -325,10 +313,7 @@ def predict_peer_review_recalculation(
 ):
     model = LOADED_MODELS.get("rf2_recalc")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF2 recalculation model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF2 recalculation model is not available.")
 
     input_data = pd.DataFrame([
         {
@@ -372,10 +357,7 @@ def predict_revision_early(
 ):
     model = LOADED_MODELS.get("rf3_early")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF3 early model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF3 early model is not available.")
 
     input_data = pd.DataFrame([
         {
@@ -415,10 +397,7 @@ def predict_revision_recalc(
 ):
     model = LOADED_MODELS.get("rf3_recalc")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF3 recalculation model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF3 recalculation model is not available.")
 
     input_data = pd.DataFrame([
         {
@@ -457,10 +436,7 @@ class RF5EarlyRequest(BaseModel):
 def predict_publication_early(request: RF5EarlyRequest):
     model = LOADED_MODELS.get("rf5_early")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF5 early model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF5 early model is not available.")
 
     input_data = pd.DataFrame([{
         "subject_area": request.subject_area,
@@ -486,10 +462,7 @@ class RF5RecalcRequest(BaseModel):
 def predict_publication_recalculation(request: RF5RecalcRequest):
     model = LOADED_MODELS.get("rf5_recalc")
     if model is None:
-        return {
-            "status": "error",
-            "message": "RF5 recalculation model is not available."
-        }
+        raise HTTPException(status_code=503, detail="RF5 recalculation model is not available.")
 
     input_data = pd.DataFrame([{
         "subject_area": request.subject_area,
@@ -516,7 +489,19 @@ def models_status():
     model, whether to call this service or fall back to the historical
     baseline. Backed entirely by the registry -- reflects whatever is
     currently marked ACTIVE, whether or not it has been hot-reloaded yet."""
-    return registry.status_report()
+    report = registry.status_report()
+    # Registry-only status is not enough: a row can be ACTIVE and meet the
+    # record floor while its file failed to load (e.g. bad path). Report
+    # NOT_READY then, so Laravel falls back to the historical baseline
+    # instead of calling an endpoint that cannot answer.
+    for name, entry in report.items():
+        if name not in RELOADABLE_MODELS:
+            continue
+        loaded = LOADED_MODELS.get(name) is not None
+        entry["loaded"] = loaded
+        if not loaded and entry["status"] == "READY":
+            entry["status"] = "NOT_READY"
+    return report
 
 
 @app.post("/models/train/{model_name}")
